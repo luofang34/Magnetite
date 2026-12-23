@@ -5,6 +5,7 @@
 //!   magnetite-bench            print the gap summary, compile times and parity count
 //!   magnetite-bench --table    print the deterministic measurement table
 //!   magnetite-bench --parity   print the Rust-feature parity table
+//!   magnetite-bench --parity S the same, for the probes whose name contains S
 //!   magnetite-bench --bless    rewrite `artifacts/v2_bench_gap.tsv` and `artifacts/v2_rust_parity.tsv`
 //!   magnetite-bench --emit DIR write every backend's code as `DIR/<kernel>.<target>.<backend>.s`
 
@@ -15,7 +16,9 @@ use magnetite_bench::kernels::{lower_kernel, CORPUS};
 use magnetite_bench::measure::{
     build_all, geomean_ratio, measure_kernel, render_rows, Row, TimeRow,
 };
-use magnetite_bench::parity::{measure_parity, render_parity, supported, ParityRow};
+use magnetite_bench::parity::{
+    measure_parity, measure_probes, render_parity, supported, ParityRow,
+};
 use magnetite_bench::{llvm_tool, repo_root, Target};
 
 /// Disassemble every backend's code for every kernel into `dir`, one function label per
@@ -86,7 +89,12 @@ fn main() {
     let mode = std::env::args().nth(1);
     let work = std::env::temp_dir().join(format!("magnetite-bench-{}", std::process::id()));
     if mode.as_deref() == Some("--parity") {
-        print!("{}", render_parity(&parity_or_exit(&work)));
+        let filter = std::env::args().nth(2).unwrap_or_default();
+        let rows = measure_probes(&work.join("parity"), &filter).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        });
+        print!("{}", render_parity(&rows));
         let _ = std::fs::remove_dir_all(&work);
         return;
     }

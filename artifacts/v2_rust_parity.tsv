@@ -3,18 +3,22 @@ abs_diff_pow2	off	unsupported: unsupported MIR rvalue `copy _8 as core::option::
 abs_diff_pow2	on	unsupported: unsupported MIR rvalue `copy _8 as core::option::Option<core::num::NonZero<u32>> (Transmute)`: e
 abs_neg	off	ok
 abs_neg	on	ok
-aggregate_loop_state	off	unsupported: an aggregate result of 104 bits does not fit the one value a MiniIR v2 function returns
-aggregate_loop_state	on	unsupported: an aggregate result of 104 bits does not fit the one value a MiniIR v2 function returns
+aggregate_loop_state	off	ok
+aggregate_loop_state	on	ok
 arg_in_memory	off	ok
 arg_in_memory	on	ok
 array_2d	off	ok
 array_2d	on	ok
 array_bounds_check	off	ok
 array_bounds_check	on	ok
+array_by_value	off	ok
+array_by_value	on	ok
 array_copy	off	ok
 array_copy	on	ok
-array_iter_loop	off	unsupported: unsupported MIR rvalue `copy _17 as core::ptr::NonNull<[u32]> (Transmute)` for a `NonNull<[u32]>
-array_iter_loop	on	unsupported: unsupported MIR rvalue `copy _17 as core::ptr::NonNull<[u32]> (Transmute)` for a `NonNull<[u32]>
+array_into_iter	off	unsupported: signature local _1: unsupported MIR type for MiniIR v2: &mut core::array::iter::iter_inner::Poly
+array_into_iter	on	unsupported: signature local _1: unsupported MIR type for MiniIR v2: &mut core::array::iter::iter_inner::Poly
+array_iter_loop	off	ok
+array_iter_loop	on	ok
 array_local	off	ok
 array_local	on	ok
 array_loop	off	ok
@@ -31,6 +35,8 @@ bool_char_fields	off	ok
 bool_char_fields	on	ok
 bool_logic	off	ok
 bool_logic	on	ok
+byte_array_transmutes	off	ok
+byte_array_transmutes	on	ok
 char_ops	off	ok
 char_ops	on	ok
 checked_add_opt	off	ok
@@ -61,8 +67,8 @@ enum_in_memory	off	ok
 enum_in_memory	on	ok
 enum_negative_discr	off	ok
 enum_negative_discr	on	ok
-enum_payload	off	unsupported: an aggregate result of 72 bits does not fit the one value a MiniIR v2 function returns
-enum_payload	on	unsupported: an aggregate result of 72 bits does not fit the one value a MiniIR v2 function returns
+enum_payload	off	ok
+enum_payload	on	ok
 explicit_panic	off	ok
 explicit_panic	on	ok
 f32_arith	off	unsupported: unsupported MIR rvalue `move _4 as f32 (IntToFloat)` for a `f32`
@@ -79,8 +85,10 @@ generic_multi_instance	off	ok
 generic_multi_instance	on	ok
 i64_arith	off	ok
 i64_arith	on	ok
-iter_sum	off	unsupported: unsupported intrinsic `ptr_offset_from_unsigned`
-iter_sum	on	unsupported: unsupported intrinsic `ptr_offset_from_unsigned`
+iter_sum	off	ok
+iter_sum	on	ok
+large_array_copy	off	unsupported: RV32I codegen failed for `large_array_copy_off`: exceeds ILP32 a0..a7 register arguments
+large_array_copy	on	unsupported: RV32I codegen failed for `large_array_copy_on`: exceeds ILP32 a0..a7 register arguments
 loop_break_value	off	ok
 loop_break_value	on	ok
 many_args	off	unsupported: RV32I codegen failed for `many_args_off`: exceeds ILP32 a0..a7 register arguments
@@ -121,6 +129,8 @@ ref_to_ref	off	ok
 ref_to_ref	on	ok
 result_question_mark	off	ok
 result_question_mark	on	ok
+result_wide_payload	off	ok
+result_wide_payload	on	ok
 reverse_and_swap_wide	off	ok
 reverse_and_swap_wide	on	ok
 rotate	off	ok
@@ -137,8 +147,12 @@ slice_mut_param	off	ok
 slice_mut_param	on	ok
 slice_param	off	ok
 slice_param	on	ok
-slice_pattern	off	unsupported: unsupported MIR place projection: (*_1)[-1 of 2]
-slice_pattern	on	unsupported: unsupported MIR place projection: (*_1)[-1 of 2]
+slice_pattern	off	ok
+slice_pattern	on	ok
+slice_split	off	ok
+slice_split	on	ok
+slice_swap	off	ok
+slice_swap	on	ok
 stack_recursion	off	ok
 stack_recursion	on	ok
 static_table	off	unsupported: pointer constant `const {alloc1: &[u32; 4]}` needs static data in linear memory
@@ -155,8 +169,8 @@ struct_u64_fields	off	ok
 struct_u64_fields	on	ok
 struct_with_array	off	ok
 struct_with_array	on	ok
-sub_slice	off	unsupported: unsupported MIR rvalue `copy _1 as [u8; 4] (Transmute)` for a `[u8; 4]`
-sub_slice	on	unsupported: unsupported MIR rvalue `copy _1 as [u8; 4] (Transmute)` for a `[u8; 4]`
+sub_slice	off	ok
+sub_slice	on	ok
 swap_bytes	off	ok
 swap_bytes	on	ok
 swap_fields	off	ok
@@ -167,6 +181,8 @@ tuple_local	off	ok
 tuple_local	on	ok
 tuple_mixed_return	off	ok
 tuple_mixed_return	on	ok
+tuple_of_arrays	off	ok
+tuple_of_arrays	on	ok
 tuple_return	off	ok
 tuple_return	on	ok
 u128_arith	off	unsupported: unsupported MIR rvalue `copy _1 as u128 (IntToInt)` for a `u128`
@@ -175,6 +191,8 @@ unreachable_arm	off	ok
 unreachable_arm	on	ok
 while_loop	off	ok
 while_loop	on	ok
+wide_return_chain	off	ok
+wide_return_chain	on	ok
 wide_scalars_in_memory	off	ok
 wide_scalars_in_memory	on	ok
 wrapping_arith	off	ok

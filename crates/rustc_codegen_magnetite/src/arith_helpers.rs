@@ -1,8 +1,9 @@
-//! Software integer arithmetic expressed as ordinary MiniIR v2 CFG/SSA functions.
+//! Software integer arithmetic and memory copies expressed as ordinary MiniIR v2 CFG/SSA
+//! functions.
 //!
 //! These helpers deliberately use only existing MiniIR v2 operations
-//! (`Const`/`Binary`/`Jump`/`BrIf`/`Return`). Consequently they require no codec
-//! changes, no optimizer-interface changes, and remain covered by both verified
+//! (`Const`/`Binary`/`Load`/`Store`/`Jump`/`BrIf`/`Return`). Consequently they require no
+//! codec changes, no optimizer-interface changes, and remain covered by both verified
 //! backend gates (Gate 1 `validate_ir_opt`, Gate 2 `validate_rv32i_v2`).
 //!
 //! `UDiv` and `URem` have a nonzero-divisor precondition. The MIR lowering guards
@@ -15,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use magnetite_ir_v2::{BinOpV2, BlockV2, FunctionV2, InstrV2, IntTy, TermV2};
+use magnetite_ir_v2::{BinOpV2, BlockV2, FunctionV2, InstrV2, IntTy, MemWidth, TermV2};
 
 /// The integer helper families generated on demand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -374,8 +375,216 @@ fn build_div_rem(ty: IntTy, remainder: bool) -> FunctionV2 {
     }
 }
 
-/// Lazily generated, cached `MiniIR v2` arithmetic helpers appended after all
-/// user functions of the module being lowered.
+/// `copy(dst, src, count)`: copies `count` chunks of `width` from `src` to `dst`, lowest
+/// address first, and returns zero.
+///
+/// With `dst` above `src` and the ranges overlapping, the chunks between the two addresses
+/// repeat through the destination, which is how an array is filled with its first element.
+fn build_copy(width: MemWidth) -> FunctionV2 {
+    let ty = IntTy::U32;
+    let chunk_ty = unsigned_ty(width.bits());
+    let mut b = Builder::new(ty);
+    let entry = vec![0, 1, b.val(ty)];
+
+    // 1: loop header — (dst, src, count).
+    let header = b.params(3);
+    let mut header_instrs = Vec::new();
+    let zero = b.konst(&mut header_instrs, 0);
+    let more = b.bin(&mut header_instrs, BinOpV2::Ne, header[2], zero);
+
+    // 2: copy one chunk.
+    let body = b.params(3);
+    let mut body_instrs = Vec::new();
+    let chunk = b.val(chunk_ty);
+    body_instrs.push(InstrV2::Load {
+        dst: chunk,
+        width,
+        signed: false,
+        dst_ty: chunk_ty,
+        addr: body[1],
+    });
+    body_instrs.push(InstrV2::Store {
+        width,
+        addr: body[0],
+        val: chunk,
+    });
+    let step = b.konst(&mut body_instrs, u64::from(width.bytes()));
+    let next_dst = b.bin(&mut body_instrs, BinOpV2::Add, body[0], step);
+    let next_src = b.bin(&mut body_instrs, BinOpV2::Add, body[1], step);
+    let one = b.konst(&mut body_instrs, 1);
+    let next_count = b.bin(&mut body_instrs, BinOpV2::Sub, body[2], one);
+
+    // 3: done.
+    let mut done_instrs = Vec::new();
+    let result = b.konst(&mut done_instrs, 0);
+
+    FunctionV2 {
+        name: Vec::new(),
+        value_types: b.value_types,
+        param_count: 3,
+        ret_ty: ty,
+        blocks: vec![
+            BlockV2 {
+                params: entry.clone(),
+                instrs: Vec::new(),
+                term: TermV2::Jump {
+                    target: 1,
+                    args: entry,
+                },
+            },
+            BlockV2 {
+                params: header.clone(),
+                instrs: header_instrs,
+                term: TermV2::BrIf {
+                    cond: more,
+                    then_target: 2,
+                    then_args: header,
+                    else_target: 3,
+                    else_args: Vec::new(),
+                },
+            },
+            BlockV2 {
+                params: body,
+                instrs: body_instrs,
+                term: TermV2::Jump {
+                    target: 1,
+                    args: vec![next_dst, next_src, next_count],
+                },
+            },
+            BlockV2 {
+                params: Vec::new(),
+                instrs: done_instrs,
+                term: TermV2::Return { val: result },
+            },
+        ],
+    }
+}
+
+/// `move(dst, src, count)`: copies `count` chunks of `width` from `src` to `dst` as if
+/// through a buffer, whichever way the ranges overlap, and returns zero.
+fn build_move(width: MemWidth) -> FunctionV2 {
+    let ty = IntTy::U32;
+    let chunk_ty = unsigned_ty(width.bits());
+    let mut b = Builder::new(ty);
+    let entry = vec![0, 1, b.val(ty)];
+    let copy_chunk = |b: &mut Builder, instrs: &mut Vec<InstrV2>, dst: u32, src: u32| {
+        let chunk = b.val(chunk_ty);
+        instrs.push(InstrV2::Load {
+            dst: chunk,
+            width,
+            signed: false,
+            dst_ty: chunk_ty,
+            addr: src,
+        });
+        instrs.push(InstrV2::Store {
+            width,
+            addr: dst,
+            val: chunk,
+        });
+    };
+
+    // 0: a destination below the source is copied lowest address first.
+    let mut entry_instrs = Vec::new();
+    let upward = b.bin(&mut entry_instrs, BinOpV2::LtU, entry[0], entry[1]);
+
+    // 1: upward loop header — (dst, src, count).
+    let up = b.params(3);
+    let mut up_instrs = Vec::new();
+    let zero = b.konst(&mut up_instrs, 0);
+    let up_more = b.bin(&mut up_instrs, BinOpV2::Ne, up[2], zero);
+
+    // 2: copy one chunk and step up.
+    let up_body = b.params(3);
+    let mut up_body_instrs = Vec::new();
+    copy_chunk(&mut b, &mut up_body_instrs, up_body[0], up_body[1]);
+    let step = b.konst(&mut up_body_instrs, u64::from(width.bytes()));
+    let up_dst = b.bin(&mut up_body_instrs, BinOpV2::Add, up_body[0], step);
+    let up_src = b.bin(&mut up_body_instrs, BinOpV2::Add, up_body[1], step);
+    let one = b.konst(&mut up_body_instrs, 1);
+    let up_count = b.bin(&mut up_body_instrs, BinOpV2::Sub, up_body[2], one);
+
+    // 3: done.
+    let mut done_instrs = Vec::new();
+    let result = b.konst(&mut done_instrs, 0);
+
+    // 4: the downward loop starts past the last chunk of both ranges.
+    let ends = b.params(3);
+    let mut ends_instrs = Vec::new();
+    let shift = b.konst(&mut ends_instrs, u64::from(width.bytes().trailing_zeros()));
+    let len = b.bin(&mut ends_instrs, BinOpV2::Shl, ends[2], shift);
+    let dst_end = b.bin(&mut ends_instrs, BinOpV2::Add, ends[0], len);
+    let src_end = b.bin(&mut ends_instrs, BinOpV2::Add, ends[1], len);
+
+    // 5: downward loop header — (dst, src, count).
+    let down = b.params(3);
+    let mut down_instrs = Vec::new();
+    let zero = b.konst(&mut down_instrs, 0);
+    let down_more = b.bin(&mut down_instrs, BinOpV2::Ne, down[2], zero);
+
+    // 6: step down and copy one chunk.
+    let down_body = b.params(3);
+    let mut down_body_instrs = Vec::new();
+    let step = b.konst(&mut down_body_instrs, u64::from(width.bytes()));
+    let down_dst = b.bin(&mut down_body_instrs, BinOpV2::Sub, down_body[0], step);
+    let down_src = b.bin(&mut down_body_instrs, BinOpV2::Sub, down_body[1], step);
+    copy_chunk(&mut b, &mut down_body_instrs, down_dst, down_src);
+    let one = b.konst(&mut down_body_instrs, 1);
+    let down_count = b.bin(&mut down_body_instrs, BinOpV2::Sub, down_body[2], one);
+
+    let jump = |target: u32, args: Vec<u32>| TermV2::Jump { target, args };
+    let loop_or_done = |cond: u32, body: u32, args: Vec<u32>| TermV2::BrIf {
+        cond,
+        then_target: body,
+        then_args: args,
+        else_target: 3,
+        else_args: Vec::new(),
+    };
+    let block = |params: Vec<u32>, instrs: Vec<InstrV2>, term: TermV2| BlockV2 {
+        params,
+        instrs,
+        term,
+    };
+    FunctionV2 {
+        name: Vec::new(),
+        value_types: b.value_types,
+        param_count: 3,
+        ret_ty: ty,
+        blocks: vec![
+            block(
+                entry.clone(),
+                entry_instrs,
+                TermV2::BrIf {
+                    cond: upward,
+                    then_target: 1,
+                    then_args: entry.clone(),
+                    else_target: 4,
+                    else_args: entry,
+                },
+            ),
+            block(up.clone(), up_instrs, loop_or_done(up_more, 2, up)),
+            block(
+                up_body,
+                up_body_instrs,
+                jump(1, vec![up_dst, up_src, up_count]),
+            ),
+            block(Vec::new(), done_instrs, TermV2::Return { val: result }),
+            block(
+                ends.clone(),
+                ends_instrs,
+                jump(5, vec![dst_end, src_end, ends[2]]),
+            ),
+            block(down.clone(), down_instrs, loop_or_done(down_more, 6, down)),
+            block(
+                down_body,
+                down_body_instrs,
+                jump(5, vec![down_dst, down_src, down_count]),
+            ),
+        ],
+    }
+}
+
+/// Lazily generated, cached `MiniIR v2` helpers appended after all user functions of the
+/// module being lowered.
 pub struct ArithHelpers {
     first_index: u32,
     functions: Vec<FunctionV2>,
@@ -383,6 +592,7 @@ pub struct ArithHelpers {
     param_types: Vec<Vec<IntTy>>,
     ret_types: Vec<IntTy>,
     indices: HashMap<(ArithKind, u32), u32>,
+    copies: HashMap<(u32, bool), u32>,
 }
 
 impl ArithHelpers {
@@ -396,7 +606,39 @@ impl ArithHelpers {
             param_types: Vec::new(),
             ret_types: Vec::new(),
             indices: HashMap::new(),
+            copies: HashMap::new(),
         }
+    }
+
+    fn push(&mut self, mut function: FunctionV2, name: String, params: Vec<IntTy>) -> u32 {
+        // Dots cannot occur in an ordinary Rust `item_name`, so these names cannot
+        // collide with a user function while staying valid printable-ASCII MiniIR names.
+        function.name = name.as_bytes().to_vec();
+        let index = self.first_index + self.functions.len() as u32;
+        self.ret_types.push(function.ret_ty);
+        self.functions.push(function);
+        self.names.push(name);
+        self.param_types.push(params);
+        index
+    }
+
+    /// Index of the helper that copies chunks of `width`, generating it on first use:
+    /// `build_move` when the ranges may overlap either way, else `build_copy`.
+    pub fn copy(&mut self, width: MemWidth, overlapping: bool) -> u32 {
+        let key = (width.bits(), overlapping);
+        if let Some(&index) = self.copies.get(&key) {
+            return index;
+        }
+        let (function, operation) = if overlapping {
+            (build_move(width), "move")
+        } else {
+            (build_copy(width), "copy")
+        };
+        let chunk = ty_name(unsigned_ty(width.bits()));
+        let name = format!("magnetite.internal.{operation}.{chunk}");
+        let index = self.push(function, name, vec![IntTy::U32; 3]);
+        self.copies.insert(key, index);
+        index
     }
 
     /// Index of the `kind`/`bits` helper, generating it on first use.
@@ -406,7 +648,7 @@ impl ArithHelpers {
             return index;
         }
         let ty = unsigned_ty(bits);
-        let mut function = match kind {
+        let function = match kind {
             ArithKind::Mul => build_mul(ty),
             ArithKind::UDiv => build_div_rem(ty, false),
             ArithKind::URem => build_div_rem(ty, true),
@@ -416,15 +658,8 @@ impl ArithHelpers {
             ArithKind::UDiv => "udiv",
             ArithKind::URem => "urem",
         };
-        // Dots cannot occur in an ordinary Rust `item_name`, so these names cannot
-        // collide with a user function while staying valid printable-ASCII MiniIR names.
         let name = format!("magnetite.internal.{operation}.{}", ty_name(ty));
-        function.name = name.as_bytes().to_vec();
-        let index = self.first_index + self.functions.len() as u32;
-        self.functions.push(function);
-        self.names.push(name);
-        self.param_types.push(vec![ty, ty]);
-        self.ret_types.push(ty);
+        let index = self.push(function, name, vec![ty, ty]);
         self.indices.insert(key, index);
         index
     }
@@ -628,6 +863,69 @@ mod tests {
         };
         assert_eq!(q, (exp_q as u64) & mask, "SDiv/{a} / {b} @ {}", ty.bit_width());
         assert_eq!(r, (exp_r as u64) & mask, "SRem/{a} % {b} @ {}", ty.bit_width());
+    }
+
+    fn copy_module(width: MemWidth, overlapping: bool) -> ModuleV2 {
+        let mut helpers = ArithHelpers::new(0);
+        assert_eq!(helpers.copy(width, overlapping), 0);
+        assert_eq!(helpers.copy(width, overlapping), 0);
+        assert_eq!(helpers.copy(width, !overlapping), 1);
+        let (functions, _, param_types, ret_types) = helpers.finish();
+        assert_eq!(param_types, vec![vec![IntTy::U32; 3]; 2]);
+        assert_eq!(ret_types, vec![IntTy::U32; 2]);
+        let module = ModuleV2 {
+            version: MINI_IR_V2_VERSION,
+            feature_flags: 0,
+            mem_size: 64,
+            entry_func: 0,
+            functions,
+        };
+        assert!(validate_v2_module(&module));
+        module
+    }
+
+    #[test]
+    fn copy_moves_chunks_and_repeats_through_an_overlap() {
+        let init: Vec<u8> = (0..64).map(|i| i as u8 ^ 0xA5).collect();
+        for width in [MemWidth::Byte, MemWidth::Half, MemWidth::Word] {
+            let module = copy_module(width, false);
+            let bytes = width.bytes() as usize;
+            for count in [0usize, 1, 5] {
+                let run = |dst: usize, src: usize| {
+                    let args = [dst as u64, src as u64, count as u64];
+                    let outcome = eval_v2_module(&module, 0, &args, &init, FUEL).expect("copy");
+                    assert_eq!(outcome.value, 0);
+                    outcome.mem
+                };
+                let mut moved = init.clone();
+                moved.copy_within(8..8 + count * bytes, 32);
+                assert_eq!(run(32, 8), moved, "{width:?} x {count}");
+
+                let mut filled = init.clone();
+                for i in 0..count * bytes {
+                    filled[8 + bytes + i] = filled[8 + i];
+                }
+                assert_eq!(run(8 + bytes, 8), filled, "{width:?} x {count} overlapping");
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_copy_matches_copy_within_in_both_directions() {
+        let init: Vec<u8> = (0..64).map(|i| (i as u8).wrapping_mul(37)).collect();
+        for width in [MemWidth::Byte, MemWidth::Half, MemWidth::Word] {
+            let module = copy_module(width, true);
+            let bytes = width.bytes() as usize;
+            for count in [0usize, 1, 2, 6] {
+                for (dst, src) in [(8, 8), (8, 8 + bytes), (8 + bytes, 8), (8, 36), (36, 8)] {
+                    let args = [dst as u64, src as u64, count as u64];
+                    let outcome = eval_v2_module(&module, 0, &args, &init, FUEL).expect("copy");
+                    let mut expected = init.clone();
+                    expected.copy_within(src..src + count * bytes, dst);
+                    assert_eq!(outcome.mem, expected, "{width:?} x {count}: {src} -> {dst}");
+                }
+            }
+        }
     }
 
     #[test]

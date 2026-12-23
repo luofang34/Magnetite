@@ -12,8 +12,11 @@ use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::mir::Location;
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout};
 
-/// Loads and stores one copy, constant or array initializer may expand to.
+/// Loads and stores one constant or array initializer may expand to.
 const MAX_INLINE_CHUNKS: u64 = 256;
+
+/// Chunks a copy moves with loads and stores of its own; a longer one calls the copy helper.
+const INLINE_COPY_CHUNKS: u64 = 8;
 
 pub(super) fn layout_of<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -30,6 +33,15 @@ fn mem_width(bytes: u64) -> Result<MemWidth, String> {
         4 => Ok(MemWidth::Word),
         8 => Ok(MemWidth::DWord),
         n => Err(format!("a {n}-byte scalar in linear memory")),
+    }
+}
+
+fn signed_for(ty: IntTy) -> IntTy {
+    match ty.bit_width() {
+        8 => IntTy::I8,
+        16 => IntTy::I16,
+        32 => IntTy::I32,
+        _ => IntTy::I64,
     }
 }
 
@@ -56,6 +68,26 @@ fn struct_field_tys<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Vec<Ty<'tcx>> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Whether a `ty` crosses a call as the address of its bytes: it holds an array, so it has
+/// no scalars to pass.
+pub(super) fn passed_in_memory<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    fn storable<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+        match *ty.kind() {
+            TyKind::Array(elem, _) => storable(tcx, elem),
+            TyKind::Tuple(_) | TyKind::Closure(..) => struct_field_tys(tcx, ty)
+                .into_iter()
+                .all(|f| storable(tcx, f)),
+            TyKind::Adt(def, _) if def.is_struct() => struct_field_tys(tcx, ty)
+                .into_iter()
+                .all(|f| storable(tcx, f)),
+            _ => lower_shape(tcx, ty).is_ok(),
+        }
+    }
+    lower_shape(tcx, ty).is_err()
+        && storable(tcx, ty)
+        && layout_of(tcx, ty).is_ok_and(|l| l.is_sized() && l.align.bytes() <= 8)
 }
 
 /// An address in linear memory: `base`, a `U32` value, plus a constant.
@@ -92,6 +124,9 @@ pub(super) struct MemLocal<'tcx> {
     /// Offset in the frame; `None` for a zero-sized local, which has no bytes.
     pub offset: Option<u32>,
     pub ty: Ty<'tcx>,
+    /// The return place of a function whose result is `RetAbi::Memory`: it lives at the
+    /// address the caller passed, not in the frame.
+    pub at_ret: bool,
 }
 
 /// What is decided about one function before any function is lowered.
@@ -100,18 +135,42 @@ pub(super) struct FramePlan<'tcx> {
     pub doomed: BTreeSet<BasicBlock>,
     /// Statements, by block and index, that assign a local nothing reads.
     pub dead: BTreeSet<(BasicBlock, usize)>,
+    /// The locals those statements assign.
+    pub dead_locals: BTreeSet<Local>,
     pub mem_locals: HashMap<Local, MemLocal<'tcx>>,
     /// Bytes of the frame, a multiple of 8.
     pub frame_size: u32,
     /// The functions of the module that live blocks call.
     pub callees: Vec<Instance<'tcx>>,
+    /// Offset of the bytes a transmute between differently laid out types goes through.
+    pub scratch: Option<u32>,
+    /// Offset of the area callees return aggregates of more than 64 bits into.
+    pub ret_area: Option<u32>,
+}
+
+/// Bytes of scratch memory a transmute of `from` to `to` may need: none when their scalars
+/// pair up, or when one of the two is not held in SSA values to begin with.
+fn transmute_scratch<'tcx>(tcx: TyCtxt<'tcx>, from: Ty<'tcx>, to: Ty<'tcx>) -> u64 {
+    let (Ok(from_shape), Ok(to_shape)) = (lower_shape(tcx, from), lower_shape(tcx, to)) else {
+        return 0;
+    };
+    let widths = |shape: &Shape| -> Vec<u32> {
+        shape.leaves().iter().map(|l| l.ir_ty.bit_width()).collect()
+    };
+    if widths(&from_shape) == widths(&to_shape) {
+        return 0;
+    }
+    layout_of(tcx, to).map_or(0, |l| l.size.bytes())
 }
 
 struct LocalsIn(Vec<Local>);
 
 impl<'tcx> Visitor<'tcx> for LocalsIn {
-    fn visit_local(&mut self, local: Local, _: PlaceContext, _: Location) {
-        self.0.push(local);
+    fn visit_local(&mut self, local: Local, context: PlaceContext, _: Location) {
+        // Storage markers and debug info mention a local without reading it.
+        if !matches!(context, PlaceContext::NonUse(_)) {
+            self.0.push(local);
+        }
     }
 }
 
@@ -140,7 +199,11 @@ fn stmt_reads_def<'tcx>(stmt: &mir::Statement<'tcx>) -> (Vec<Local>, Option<Loca
             place_def(place, &mut reads.0)
         }
         StatementKind::SetDiscriminant { place, .. } => place_def(place, &mut reads.0),
-        _ => None,
+        // Whatever else a statement mentions, it may read.
+        _ => {
+            reads.visit_statement(stmt, Location::START);
+            None
+        }
     };
     (reads.0, def)
 }
@@ -164,7 +227,8 @@ fn term_reads_def<'tcx>(term: &mir::Terminator<'tcx>) -> (Vec<Local>, Option<Loc
             }
             def = place_def(destination, &mut reads.0);
         }
-        _ => {}
+        // Whatever else a terminator mentions, it may read.
+        _ => reads.visit_terminator(term, Location::START),
     }
     (reads.0, def)
 }
@@ -205,9 +269,15 @@ impl<'tcx> FramePlan<'tcx> {
             }
         }
 
+        let dead_locals = dead
+            .iter()
+            .filter_map(|&(bb, i)| stmt_reads_def(&body.basic_blocks[bb].statements[i]).1)
+            .collect();
         let mut used = read;
         let mut address_taken: BTreeSet<Local> = BTreeSet::new();
         let mut callees = Vec::new();
+        let mut scratch_size = 0u64;
+        let mut ret_leaves = 0u64;
         for &bb in &live {
             let data = &body.basic_blocks[bb];
             for (i, stmt) in data.statements.iter().enumerate() {
@@ -221,16 +291,44 @@ impl<'tcx> FramePlan<'tcx> {
                             address_taken.insert(place.local);
                         }
                     }
+                    if let Rvalue::Cast(CastKind::Transmute, op, to) = &assign.1 {
+                        let from = mono_in(tcx, instance, op.ty(body, tcx));
+                        let to = mono_in(tcx, instance, *to);
+                        scratch_size = scratch_size.max(transmute_scratch(tcx, from, to));
+                    }
                 }
             }
             let term = data.terminator();
             used.extend(term_reads_def(term).1);
-            if let TerminatorKind::Call { func, target, .. } = &term.kind {
+            if let TerminatorKind::Call {
+                func,
+                args,
+                target,
+                destination,
+                ..
+            } = &term.kind
+            {
                 let func_ty = mono_in(tcx, instance, func.ty(body, tcx));
                 if let Ok(Callee::Function(callee)) =
                     classify_callee(tcx, func_ty, target.is_none())
                 {
                     callees.push(callee);
+                    // A constant passed in memory is written to scratch bytes first.
+                    let mut const_args = 0u64;
+                    for arg in args {
+                        let ty = mono_in(tcx, instance, arg.node.ty(body, tcx));
+                        if arg.node.constant().is_some() && passed_in_memory(tcx, ty) {
+                            const_args += layout_of(tcx, ty)
+                                .map_or(0, |l| l.size.bytes().next_multiple_of(8));
+                        }
+                    }
+                    scratch_size = scratch_size.max(const_args);
+                    let ret_ty = mono_in(tcx, instance, destination.ty(body, tcx).ty);
+                    if let Ok(shape) = lower_shape(tcx, ret_ty) {
+                        if let RetAbi::Indirect(leaves) = RetAbi::of(shape.leaves()) {
+                            ret_leaves = ret_leaves.max(leaves.len() as u64);
+                        }
+                    }
                 }
             }
         }
@@ -244,6 +342,15 @@ impl<'tcx> FramePlan<'tcx> {
             let ty = mono_in(tcx, instance, body.local_decls[local].ty);
             // A value with an array in it has no leaves to keep in SSA values.
             if !address_taken.contains(&local) && lower_shape(tcx, ty).is_ok() {
+                continue;
+            }
+            if local == RETURN_PLACE && passed_in_memory(tcx, ty) {
+                let at_ret = MemLocal {
+                    offset: None,
+                    ty,
+                    at_ret: true,
+                };
+                mem_locals.insert(local, at_ret);
                 continue;
             }
             let Ok(layout) = layout_of(tcx, ty) else {
@@ -260,16 +367,30 @@ impl<'tcx> FramePlan<'tcx> {
                 frame_size = at + size;
                 Some(at as u32)
             };
-            mem_locals.insert(local, MemLocal { offset, ty });
+            let at_ret = false;
+            mem_locals.insert(local, MemLocal { offset, ty, at_ret });
         }
+
+        let mut reserve = |bytes: u64| {
+            (bytes > 0).then(|| {
+                let at = frame_size.next_multiple_of(8);
+                frame_size = at + bytes;
+                at as u32
+            })
+        };
+        let scratch = reserve(scratch_size);
+        let ret_area = reserve(8 * ret_leaves);
 
         FramePlan {
             reachable,
             doomed,
             dead,
+            dead_locals,
             mem_locals,
             frame_size: frame_size.next_multiple_of(8) as u32,
             callees,
+            scratch,
+            ret_area,
         }
     }
 }
@@ -368,6 +489,11 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         out: &mut Vec<MemLeaf>,
     ) -> Result<(), String> {
         let tcx = self.tcx;
+        // A pattern type restricts the values of its base type, not its layout.
+        let ty = match *ty.kind() {
+            TyKind::Pat(base, _) => base,
+            _ => ty,
+        };
         let word = |offset: u32, info: ScalarInfo, guards: &[(usize, u64)]| MemLeaf {
             slot: Some((offset, MemWidth::Word, false)),
             fixed: 0,
@@ -530,19 +656,200 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         addr: MemAddr,
         ty: Ty<'tcx>,
     ) -> Result<Vec<(u32, ScalarInfo)>, String> {
+        self.load_ty_at(instrs, addr, ty, u64::MAX)
+    }
+
+    /// The leaves of a `ty` read at `addr`, which is only known to be aligned to `align`.
+    pub(super) fn load_ty_at(
+        &mut self,
+        instrs: &mut Vec<InstrV2>,
+        addr: MemAddr,
+        ty: Ty<'tcx>,
+        align: u64,
+    ) -> Result<Vec<(u32, ScalarInfo)>, String> {
         let mut out = Vec::new();
         for leaf in self.leaves_of(ty)? {
             let ir_ty = leaf.info.ir_ty;
             let val = match leaf.slot {
                 None => self.emit_const(instrs, ir_ty, leaf.fixed),
                 Some((offset, width, signed)) => {
-                    let at = self.emit_addr(instrs, addr.at(u64::from(offset)));
-                    self.emit_load(instrs, at, width, signed, ir_ty)
+                    let at = addr.at(u64::from(offset));
+                    self.load_at(instrs, at, width, signed, ir_ty, align)
                 }
             };
             out.push((val, leaf.info));
         }
         Ok(out)
+    }
+
+    /// Load a scalar of `width` at `addr` as a `ty`, in pieces no wider than `align`.
+    fn load_at(
+        &mut self,
+        instrs: &mut Vec<InstrV2>,
+        addr: MemAddr,
+        width: MemWidth,
+        signed: bool,
+        ty: IntTy,
+        align: u64,
+    ) -> u32 {
+        let bytes = u64::from(width.bytes());
+        if bytes <= align {
+            let at = self.emit_addr(instrs, addr);
+            return self.emit_load(instrs, at, width, signed, ty);
+        }
+        let wide = width_ty(width);
+        let piece = mem_width(align).expect("an alignment below the width of a scalar");
+        let mut acc = None;
+        for i in 0..bytes / align {
+            let at = self.emit_addr(instrs, addr.at(i * align));
+            let mut part = self.emit_load(instrs, at, piece, false, wide);
+            if i > 0 {
+                part = self.emit_binary_const(instrs, BinOpV2::Shl, wide, part, 8 * align * i);
+            }
+            acc = Some(match acc {
+                None => part,
+                Some(acc) => self.emit_binary(instrs, BinOpV2::Or, wide, acc, part),
+            });
+        }
+        // At the width and signedness loaded, then extended as one load would.
+        let narrow = if signed { signed_for(wide) } else { wide };
+        let val = self.emit_cast(instrs, acc.expect("several pieces"), wide, narrow, false);
+        self.emit_cast(instrs, val, narrow, ty, signed)
+    }
+
+    /// Store the low `width` of `val`, a `val_ty`, at `addr` in pieces no wider than `align`.
+    fn store_at(
+        &mut self,
+        instrs: &mut Vec<InstrV2>,
+        addr: MemAddr,
+        width: MemWidth,
+        val: u32,
+        val_ty: IntTy,
+        align: u64,
+    ) {
+        let bytes = u64::from(width.bytes());
+        if bytes <= align {
+            let at = self.emit_addr(instrs, addr);
+            return self.emit_store(instrs, at, width, val);
+        }
+        let unsigned = unsigned_for(val_ty);
+        let val = self.emit_cast(instrs, val, val_ty, unsigned, false);
+        let piece = mem_width(align).expect("an alignment below the width of a scalar");
+        for i in 0..bytes / align {
+            let part = match i {
+                0 => val,
+                _ => self.emit_binary_const(instrs, BinOpV2::ShrU, unsigned, val, 8 * align * i),
+            };
+            let at = self.emit_addr(instrs, addr.at(i * align));
+            self.emit_store(instrs, at, piece, part);
+        }
+    }
+
+    /// The address of `op`, a value passed in memory. A constant is written to the frame's
+    /// scratch bytes at `*scratch`, which moves past it.
+    pub(super) fn operand_addr(
+        &mut self,
+        op: &Operand<'tcx>,
+        scratch: &mut u32,
+        env: &HashMap<LocalSlot, u32>,
+        instrs: &mut Vec<InstrV2>,
+    ) -> Result<u32, String> {
+        let addr = match op {
+            Operand::Copy(place) | Operand::Move(place) => match self.place(place, env, instrs)? {
+                PlaceRef::Mem { addr, .. } => addr,
+                PlaceRef::Leaves { .. } => {
+                    return Err(format!("internal error: `{place:?}` is not in memory"));
+                }
+            },
+            _ => {
+                let ty = self.mono(op.ty(self.body, self.tcx));
+                let base = self.plan.scratch.ok_or("no scratch bytes in the frame")?;
+                let addr = self.frame_slot(base + *scratch, env, instrs)?;
+                *scratch += layout_of(self.tcx, ty)?.size.bytes().next_multiple_of(8) as u32;
+                self.assign_operand_mem(addr, ty, op, env, instrs)?;
+                addr
+            }
+        };
+        Ok(self.emit_addr(instrs, addr))
+    }
+
+    /// The area of the frame callees return wide aggregates into.
+    pub(super) fn ret_area(
+        &mut self,
+        env: &HashMap<LocalSlot, u32>,
+        instrs: &mut Vec<InstrV2>,
+    ) -> Result<MemAddr, String> {
+        let offset = self
+            .plan
+            .ret_area
+            .ok_or("internal error: no return area in the frame")?;
+        self.frame_slot(offset, env, instrs)
+    }
+
+    /// Store leaf `i` of `vals` in the 8 bytes at `addr + 8 * i`.
+    pub(super) fn store_leaf_slots(
+        &mut self,
+        instrs: &mut Vec<InstrV2>,
+        addr: MemAddr,
+        vals: &[(u32, ScalarInfo)],
+    ) {
+        for (i, &(val, info)) in vals.iter().enumerate() {
+            let width = mem_width(u64::from(info.ir_ty.bit_width() / 8)).expect("a scalar");
+            let at = self.emit_addr(instrs, addr.at(8 * i as u64));
+            self.emit_store(instrs, at, width, val);
+        }
+    }
+
+    /// The leaves `store_leaf_slots` stored at `addr`.
+    pub(super) fn load_leaf_slots(
+        &mut self,
+        instrs: &mut Vec<InstrV2>,
+        addr: MemAddr,
+        infos: &[ScalarInfo],
+    ) -> Vec<(u32, ScalarInfo)> {
+        let mut out = Vec::with_capacity(infos.len());
+        for (i, &info) in infos.iter().enumerate() {
+            let width = mem_width(u64::from(info.ir_ty.bit_width() / 8)).expect("a scalar");
+            let at = self.emit_addr(instrs, addr.at(8 * i as u64));
+            out.push((self.emit_load(instrs, at, width, false, info.ir_ty), info));
+        }
+        out
+    }
+
+    /// The leaves of `op`, a value only held in memory, read as a `dst_ty`.
+    pub(super) fn transmute_from_mem(
+        &mut self,
+        op: &Operand<'tcx>,
+        dst_ty: Ty<'tcx>,
+        env: &HashMap<LocalSlot, u32>,
+        instrs: &mut Vec<InstrV2>,
+    ) -> Result<Vec<(u32, ScalarInfo)>, String> {
+        let unsupported = || format!("unsupported transmute of `{op:?}`");
+        let src_ty = self.mono(op.ty(self.body, self.tcx));
+        let (Operand::Copy(place) | Operand::Move(place)) = op else {
+            return Err(unsupported());
+        };
+        let PlaceRef::Mem { addr, .. } = self.place(place, env, instrs)? else {
+            return Err(unsupported());
+        };
+        let align = layout_of(self.tcx, src_ty)?.align.bytes();
+        self.load_ty_at(instrs, addr, dst_ty, align)
+    }
+
+    /// `vals`, the leaves of a `src_ty`, stored in the frame's scratch bytes and loaded
+    /// from there as a `dst_ty`.
+    pub(super) fn transmute_through_scratch(
+        &mut self,
+        vals: Vec<(u32, ScalarInfo)>,
+        src_ty: Ty<'tcx>,
+        dst_ty: Ty<'tcx>,
+        env: &HashMap<LocalSlot, u32>,
+        instrs: &mut Vec<InstrV2>,
+    ) -> Result<Vec<(u32, ScalarInfo)>, String> {
+        let offset = self.plan.scratch.ok_or("no scratch bytes in the frame")?;
+        let addr = self.frame_slot(offset, env, instrs)?;
+        self.store_ty(instrs, addr, src_ty, vals)?;
+        self.load_ty(instrs, addr, dst_ty)
     }
 
     /// The tag leaf of the enum `ty` at `addr`.
@@ -600,6 +907,18 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         ty: Ty<'tcx>,
         vals: Vec<(u32, ScalarInfo)>,
     ) -> Result<(), String> {
+        self.store_ty_at(instrs, addr, ty, vals, u64::MAX)
+    }
+
+    /// Store `vals` as a `ty` at `addr`, which is only known to be aligned to `align`.
+    pub(super) fn store_ty_at(
+        &mut self,
+        instrs: &mut Vec<InstrV2>,
+        addr: MemAddr,
+        ty: Ty<'tcx>,
+        vals: Vec<(u32, ScalarInfo)>,
+        align: u64,
+    ) -> Result<(), String> {
         let leaves = self.leaves_of(ty)?;
         if leaves.len() != vals.len() {
             return Err(format!(
@@ -635,10 +954,10 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 val = self.emit_cast(instrs, val, val_ty, width_ty(width), val_ty.is_signed());
                 val_ty = width_ty(width);
             }
-            let at = self.emit_addr(instrs, addr.at(u64::from(offset)));
+            let at = addr.at(u64::from(offset));
             if !conds.is_empty() {
                 // The bytes belong to another variant unless every tag matches: keep them.
-                let old = self.emit_load(instrs, at, width, false, val_ty);
+                let old = self.load_at(instrs, at, width, false, val_ty, align);
                 let mut all = None;
                 for (tag_val, tag_ty, discr) in conds {
                     let eq = self.emit_binary_const(instrs, BinOpV2::Eq, tag_ty, tag_val, discr);
@@ -654,7 +973,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 let diff = self.emit_binary(instrs, BinOpV2::And, val_ty, diff, mask);
                 val = self.emit_binary(instrs, BinOpV2::Xor, val_ty, old, diff);
             }
-            self.emit_store(instrs, at, width, val);
+            self.store_at(instrs, at, width, val, val_ty, align);
         }
         Ok(())
     }
@@ -696,7 +1015,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
     }
 
     /// Copy `size` bytes between places that do not overlap and are aligned to `align`.
-    fn copy_mem(
+    pub(super) fn copy_mem(
         &mut self,
         instrs: &mut Vec<InstrV2>,
         dst: MemAddr,
@@ -706,8 +1025,10 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
     ) -> Result<(), String> {
         let chunk = align.min(4);
         let width = mem_width(chunk)?;
-        if size / chunk > MAX_INLINE_CHUNKS {
-            return Err(format!("a copy of {size} bytes"));
+        if size / chunk > INLINE_COPY_CHUNKS {
+            let count = self.emit_const(instrs, IntTy::U32, size / chunk);
+            self.copy_chunks(instrs, dst, src, count, width, false);
+            return Ok(());
         }
         for i in 0..size / chunk {
             let from = self.emit_addr(instrs, src.at(i * chunk));
@@ -715,6 +1036,77 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             let to = self.emit_addr(instrs, dst.at(i * chunk));
             self.emit_store(instrs, to, width, val);
         }
+        Ok(())
+    }
+
+    /// Copy `count` chunks of `width` from `src` to `dst`: lowest address first, or as if
+    /// through a buffer when `overlapping`.
+    fn copy_chunks(
+        &mut self,
+        instrs: &mut Vec<InstrV2>,
+        dst: MemAddr,
+        src: MemAddr,
+        count: u32,
+        width: MemWidth,
+        overlapping: bool,
+    ) {
+        self.uses_linear_mem = true;
+        let callee = self.helpers.copy(width, overlapping);
+        let args = vec![
+            self.emit_addr(instrs, dst),
+            self.emit_addr(instrs, src),
+            count,
+        ];
+        let dst = self.alloc_val(IntTy::U32);
+        instrs.push(InstrV2::Call { dst, callee, args });
+    }
+
+    /// Copy `count` values of the type `src` points to; the ranges may overlap only when
+    /// `overlapping`.
+    pub(super) fn copy_values(
+        &mut self,
+        instrs: &mut Vec<InstrV2>,
+        dst: u32,
+        src: &Operand<'tcx>,
+        src_val: u32,
+        count: u32,
+        overlapping: bool,
+    ) -> Result<(), String> {
+        let layout = layout_of(self.tcx, self.pointee_ty(src)?)?;
+        let (size, align) = (layout.size.bytes(), layout.align.bytes());
+        let (dst, src) = (
+            MemAddr {
+                base: dst,
+                offset: 0,
+            },
+            MemAddr {
+                base: src_val,
+                offset: 0,
+            },
+        );
+        let chunk = align.min(4);
+        let width = mem_width(chunk)?;
+        let chunks = match self.consts[count as usize] {
+            Some(count) if !overlapping => {
+                return self.copy_mem(instrs, dst, src, count * size, align);
+            }
+            // Every load before the first store, so an overlap cannot be seen.
+            Some(count) if count * size / chunk <= INLINE_COPY_CHUNKS => {
+                let mut vals = Vec::new();
+                for i in 0..count * size / chunk {
+                    let from = self.emit_addr(instrs, src.at(i * chunk));
+                    vals.push(self.emit_load(instrs, from, width, false, width_ty(width)));
+                }
+                for (i, val) in (0..).zip(vals) {
+                    let to = self.emit_addr(instrs, dst.at(i * chunk));
+                    self.emit_store(instrs, to, width, val);
+                }
+                return Ok(());
+            }
+            _ if size == 0 => return Ok(()),
+            _ => self.mul_const(instrs, count, size / chunk),
+        };
+        self.copy_chunks(instrs, dst, src, chunks, width, overlapping);
         Ok(())
     }
 
@@ -817,6 +1209,23 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         let stride_of = |elem: Ty<'tcx>| layout_of(self.tcx, elem).map(|l| l.size.bytes());
         match rv {
             Rvalue::Use(op, _) => self.assign_operand_mem(addr, ty, op, env, instrs),
+            Rvalue::Cast(CastKind::Transmute, op, _) => {
+                let src_ty = self.mono(op.ty(self.body, self.tcx));
+                let align = layout.align.bytes();
+                if lower_shape(self.tcx, src_ty).is_ok() {
+                    // The scalars of the source, written where its own layout puts them.
+                    let vals = self.eval_operand_leaves(op, env, instrs)?;
+                    return self.store_ty_at(instrs, addr, src_ty, vals, align);
+                }
+                let (Operand::Copy(place) | Operand::Move(place)) = op else {
+                    return Err(unsupported());
+                };
+                let PlaceRef::Mem { addr: src, .. } = self.place(place, env, instrs)? else {
+                    return Err(unsupported());
+                };
+                let align = align.min(layout_of(self.tcx, src_ty)?.align.bytes());
+                self.copy_mem(instrs, addr, src, layout.size.bytes(), align)
+            }
             Rvalue::Repeat(op, _) => {
                 let TyKind::Array(elem, count) = *ty.kind() else {
                     return Err(unsupported());
@@ -825,11 +1234,17 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     .try_to_target_usize(self.tcx)
                     .ok_or_else(unsupported)?;
                 let stride = stride_of(elem)?;
-                if let Ok(shape) = lower_shape(self.tcx, elem) {
+                let elem_layout = layout_of(self.tcx, elem)?;
+                let chunk = elem_layout.align.bytes().min(4);
+                let chunks = stride / chunk;
+                if count > 1 && count * chunks > INLINE_COPY_CHUNKS {
+                    // The first element, then a copy onto the next that repeats it.
+                    self.assign_operand_mem(addr, elem, op, env, instrs)?;
+                    let n = self.emit_const(instrs, IntTy::U32, (count - 1) * chunks);
+                    let width = mem_width(chunk)?;
+                    self.copy_chunks(instrs, addr.at(stride), addr, n, width, false);
+                } else if lower_shape(self.tcx, elem).is_ok() {
                     let vals = self.eval_operand_leaves(op, env, instrs)?;
-                    if count * u64::from(shape.leaf_count()) > MAX_INLINE_CHUNKS {
-                        return Err(format!("an array initializer of {count} elements"));
-                    }
                     for i in 0..count {
                         self.store_ty(instrs, addr.at(i * stride), elem, vals.clone())?;
                     }
@@ -895,17 +1310,31 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         env: &HashMap<LocalSlot, u32>,
         instrs: &mut Vec<InstrV2>,
     ) -> Result<MemAddr, String> {
+        if local.at_ret {
+            let (base, _) = self.read_slot(self.ret_slot, env, instrs)?;
+            return Ok(MemAddr { base, offset: 0 });
+        }
         match local.offset {
             // Any aligned address other than null serves a value with no bytes.
             None => Ok(MemAddr {
                 base: self.emit_const(instrs, IntTy::U32, 8),
                 offset: 0,
             }),
-            Some(offset) => Ok(MemAddr {
-                base: self.read_sp(env, instrs)?,
-                offset: offset.wrapping_sub(self.plan.frame_size),
-            }),
+            Some(offset) => self.frame_slot(offset, env, instrs),
         }
+    }
+
+    /// The address of the frame's byte `offset`.
+    pub(super) fn frame_slot(
+        &mut self,
+        offset: u32,
+        env: &HashMap<LocalSlot, u32>,
+        instrs: &mut Vec<InstrV2>,
+    ) -> Result<MemAddr, String> {
+        Ok(MemAddr {
+            base: self.read_sp(env, instrs)?,
+            offset: offset.wrapping_sub(self.plan.frame_size),
+        })
     }
 
     /// The leaves of the whole of `local`.
@@ -915,6 +1344,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         env: &HashMap<LocalSlot, u32>,
         instrs: &mut Vec<InstrV2>,
     ) -> Result<Vec<(u32, ScalarInfo)>, String> {
+        self.note_read(local)?;
         if let Some(&in_frame) = self.plan.mem_locals.get(&local) {
             let addr = self.frame_addr(in_frame, env, instrs)?;
             return self.load_ty(instrs, addr, in_frame.ty);
@@ -928,8 +1358,31 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             .collect()
     }
 
-    /// Where `place` lives, computing its address when that is in linear memory.
+    /// The lowering reads `local`, so no assignment to it may have been dropped as dead: the
+    /// analysis that drops them and the lowering must agree on what a read is.
+    pub(super) fn note_read(&self, local: Local) -> Result<(), String> {
+        if self.plan.dead_locals.contains(&local) {
+            return Err(format!(
+                "internal error: an assignment to {local:?} was dropped, but it is read"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Where `place`, which is read or has its address taken, lives.
     pub(super) fn place(
+        &mut self,
+        place: &Place<'tcx>,
+        env: &HashMap<LocalSlot, u32>,
+        instrs: &mut Vec<InstrV2>,
+    ) -> Result<PlaceRef<'tcx>, String> {
+        self.note_read(place.local)?;
+        self.place_mut(place, env, instrs)
+    }
+
+    /// Where `place`, which is assigned, lives, computing its address when that is in
+    /// linear memory.
+    pub(super) fn place_mut(
         &mut self,
         place: &Place<'tcx>,
         env: &HashMap<LocalSlot, u32>,
@@ -1007,14 +1460,55 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                             from_end: false,
                             ..
                         } => addr = addr.at(offset * stride),
-                        ProjectionElem::ConstantIndex { offset, .. } => {
-                            let n = array_len.ok_or_else(unsupported)?;
-                            addr = addr.at(n.wrapping_sub(offset) * stride);
-                        }
+                        ProjectionElem::ConstantIndex { offset, .. } => match array_len {
+                            Some(n) => addr = addr.at(n.wrapping_sub(offset) * stride),
+                            None => {
+                                let len = len.ok_or_else(unsupported)?;
+                                let index = self.emit_binary_const(
+                                    instrs,
+                                    BinOpV2::Sub,
+                                    IntTy::U32,
+                                    len,
+                                    offset,
+                                );
+                                let scaled = self.mul_const(instrs, index, stride);
+                                addr.base = self.emit_binary(
+                                    instrs,
+                                    BinOpV2::Add,
+                                    IntTy::U32,
+                                    addr.base,
+                                    scaled,
+                                );
+                            }
+                        },
                         _ => unreachable!(),
                     }
                     ty = elem_ty;
                     len = None;
+                }
+                ProjectionElem::Subslice { from, to, from_end } => {
+                    let (elem_ty, array_len) = match *ty.kind() {
+                        TyKind::Array(elem_ty, n) => (elem_ty, n.try_to_target_usize(self.tcx)),
+                        TyKind::Slice(elem_ty) => (elem_ty, None),
+                        _ => return Err(unsupported()),
+                    };
+                    addr = addr.at(from * layout_of(self.tcx, elem_ty)?.size.bytes());
+                    match (array_len, from_end) {
+                        (Some(n), true) => ty = Ty::new_array(self.tcx, elem_ty, n - from - to),
+                        (Some(_), false) => ty = Ty::new_array(self.tcx, elem_ty, to - from),
+                        // `to` counts back from the end of a slice.
+                        (None, true) => {
+                            let whole = len.ok_or_else(unsupported)?;
+                            len = Some(self.emit_binary_const(
+                                instrs,
+                                BinOpV2::Sub,
+                                IntTy::U32,
+                                whole,
+                                from + to,
+                            ));
+                        }
+                        (None, false) => return Err(unsupported()),
+                    }
                 }
                 _ => return Err(unsupported()),
             }

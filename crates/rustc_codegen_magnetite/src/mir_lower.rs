@@ -6,15 +6,17 @@
 //! - By-value tuples, structs, closures and enums (`Option`, `Ordering`, user enums), spread
 //!   over one SSA value per scalar they contain (`Shape`); an enum carries its discriminant
 //!   in a tag value of its own. A function's aggregate parameters become one `MiniIR v2`
-//!   parameter per scalar, and an aggregate result of at most 64 bits is packed into the one
-//!   value a `MiniIR v2` function returns (`RetAbi`).
+//!   parameter per scalar. An aggregate result of at most 64 bits is packed into the one
+//!   value a `MiniIR v2` function returns; a wider one is stored at an address the caller
+//!   passes (`RetAbi`).
 //! - References and raw pointers, as `IntTy::U32` byte offsets in `MiniIR v2` linear memory
 //!   (followed by the length for a slice or `str`). What they point to is loaded and stored
 //!   at rustc's layout of its type (`*ptr`, `*ptr = v`, fields, `ptr::read`, `ptr::write`,
 //!   `ptr.wrapping_add`/`offset`, `mem::swap`).
 //! - Arrays and slices with constant and checked dynamic indexing, and every local whose
 //!   address is taken: they live in a stack frame at the top of linear memory (`mem`), whose
-//!   overflow traps.
+//!   overflow traps. A value holding an array is passed and returned by address; copies and
+//!   array fills too long to expand are calls to generated loops (`arith_helpers`).
 //! - Wrapping & standard integer ops: `+`, `-`, `&`, `|`, `^`, `<<`, `>>`, `!`, unary `-`,
 //!   comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`, `cmp`), and `as` casts between scalars.
 //! - Multiplication (`wrapping_mul`, `unchecked_mul`, `*`) and division/remainder (`/`, `%`)
@@ -249,6 +251,8 @@ fn lower_shape<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<Shape, String> {
             }
             Ok(Shape::Enum { tag, variants })
         }
+        // A pattern type restricts the values of its base type, not its representation.
+        TyKind::Pat(base, _) => lower_shape(tcx, *base),
         // A pointer to a slice or a `str`: the address of its first element, then its length.
         TyKind::RawPtr(elem_ty, _) | TyKind::Ref(_, elem_ty, _)
             if matches!(elem_ty.kind(), TyKind::Slice(_) | TyKind::Str) =>
@@ -367,23 +371,37 @@ enum RetAbi {
     Single(ScalarInfo),
     /// Several leaves packed into one unsigned value, the first leaf in the low bits.
     Packed(IntTy, Vec<ScalarInfo>),
+    /// More than 64 bits of leaves, stored 8 bytes apart at the address the caller passes
+    /// right after the stack pointer; the value returned is a zero.
+    Indirect(Vec<ScalarInfo>),
+    /// A value passed in memory, which the callee builds at the address the caller passes
+    /// right after the stack pointer; the value returned is a zero.
+    Memory,
 }
 
 impl RetAbi {
-    fn of(leaves: Vec<ScalarInfo>) -> Result<RetAbi, String> {
+    fn of_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<RetAbi, String> {
+        match lower_shape(tcx, ty) {
+            Ok(shape) => Ok(RetAbi::of(shape.leaves())),
+            Err(_) if mem::passed_in_memory(tcx, ty) => Ok(RetAbi::Memory),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the caller passes the address the result goes to.
+    fn takes_address(&self) -> bool {
+        matches!(self, RetAbi::Indirect(_) | RetAbi::Memory)
+    }
+
+    fn of(leaves: Vec<ScalarInfo>) -> RetAbi {
         match leaves.len() {
-            0 => Ok(RetAbi::Unit),
-            1 => Ok(RetAbi::Single(leaves[0])),
-            _ => {
-                let bits: u32 = leaves.iter().map(RetAbi::leaf_bits).sum();
-                match bits {
-                    0..=32 => Ok(RetAbi::Packed(IntTy::U32, leaves)),
-                    33..=64 => Ok(RetAbi::Packed(IntTy::U64, leaves)),
-                    _ => Err(format!(
-                        "an aggregate result of {bits} bits does not fit the one value a MiniIR v2 function returns"
-                    )),
-                }
-            }
+            0 => RetAbi::Unit,
+            1 => RetAbi::Single(leaves[0]),
+            _ => match leaves.iter().map(RetAbi::leaf_bits).sum::<u32>() {
+                0..=32 => RetAbi::Packed(IntTy::U32, leaves),
+                33..=64 => RetAbi::Packed(IntTy::U64, leaves),
+                _ => RetAbi::Indirect(leaves),
+            },
         }
     }
 
@@ -397,7 +415,7 @@ impl RetAbi {
 
     fn ir_ty(&self) -> IntTy {
         match self {
-            RetAbi::Unit => IntTy::U32,
+            RetAbi::Unit | RetAbi::Indirect(_) | RetAbi::Memory => IntTy::U32,
             RetAbi::Single(info) => info.ir_ty,
             RetAbi::Packed(ty, _) => *ty,
         }
@@ -701,6 +719,9 @@ const INLINE_INTRINSICS: &[&str] = &[
     "cttz_nonzero",
     "integer_max",
     "integer_min",
+    "copy",
+    "ptr_offset_from",
+    "ptr_offset_from_unsigned",
     "rotate_left",
     "rotate_right",
     "saturating_add",
@@ -988,6 +1009,8 @@ struct FnLowerCtx<'a, 'tcx> {
     consts: Vec<Option<u64>>,
     /// Holds the stack pointer the function was called with.
     sp_slot: LocalSlot,
+    /// Holds the address the function stores a `RetAbi::Indirect` result at.
+    ret_slot: LocalSlot,
     ret_abi: RetAbi,
     /// During the dry run that finds what a block reads: the slots read so far that the
     /// block had not assigned.
@@ -1188,6 +1211,9 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         instrs: &mut Vec<InstrV2>,
     ) -> Result<(u32, ScalarInfo), String> {
         let info = self.slot_info(slot)?;
+        if slot.local != self.sp_slot.local {
+            self.note_read(slot.local)?;
+        }
         let val = match env.get(&slot) {
             Some(&v) => v,
             None => {
@@ -1343,7 +1369,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         env: &mut HashMap<LocalSlot, u32>,
         instrs: &mut Vec<InstrV2>,
     ) -> Result<(), String> {
-        match self.place(place, env, instrs)? {
+        match self.place_mut(place, env, instrs)? {
             PlaceRef::Leaves { first, shape } => {
                 self.assign_leaves(place, first, &shape, vals, env, instrs)
             }
@@ -1381,7 +1407,9 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
     /// Pack the leaves of a result into the value the function returns.
     fn pack_ret(&mut self, abi: &RetAbi, vals: &[u32], instrs: &mut Vec<InstrV2>) -> u32 {
         match abi {
-            RetAbi::Unit => self.emit_const(instrs, IntTy::U32, 0),
+            RetAbi::Unit | RetAbi::Indirect(_) | RetAbi::Memory => {
+                self.emit_const(instrs, IntTy::U32, 0)
+            }
             RetAbi::Single(_) => vals[0],
             RetAbi::Packed(ty, leaves) => {
                 let mut packed = None;
@@ -1412,7 +1440,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         instrs: &mut Vec<InstrV2>,
     ) -> Vec<(u32, ScalarInfo)> {
         match abi {
-            RetAbi::Unit => Vec::new(),
+            RetAbi::Unit | RetAbi::Indirect(_) | RetAbi::Memory => Vec::new(),
             RetAbi::Single(info) => vec![(packed, *info)],
             RetAbi::Packed(ty, leaves) => {
                 let mut out = Vec::with_capacity(leaves.len());
@@ -1764,19 +1792,20 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             Rvalue::Cast(CastKind::Transmute, op, dst_ty) => {
                 let src_ty = self.mono(op.ty(self.body, self.tcx));
                 let dst_ty = self.mono(*dst_ty);
+                let Ok(src_shape) = lower_shape(self.tcx, src_ty) else {
+                    return self.transmute_from_mem(op, dst_ty, env, instrs);
+                };
                 let vals = self.eval_operand_leaves(op, env, instrs)?;
-                match self.transmute(instrs, &vals, src_ty, dst_ty) {
-                    Ok(out) => Ok(out),
-                    Err(why) => {
-                        // A single-field wrapper of a scalar has that scalar's layout.
-                        let src = lower_shape(self.tcx, src_ty)?.transparent_scalar();
-                        let (Some(src), Some(to), [(val, _)]) = (src, dst.transparent_scalar(), &vals[..])
-                        else {
-                            return Err(format!("unsupported MIR rvalue `{rv:?}`: {why}"));
-                        };
-                        Ok(vec![(self.coerce(instrs, *val, src, to.ir_ty), to)])
-                    }
+                if let Ok(out) = self.transmute(instrs, &vals, src_ty, dst_ty) {
+                    return Ok(out);
                 }
+                // A single-field wrapper of a scalar has that scalar's layout.
+                let (src, to) = (src_shape.transparent_scalar(), dst.transparent_scalar());
+                if let (Some(src), Some(to), [(val, _)]) = (src, to, &vals[..]) {
+                    return Ok(vec![(self.coerce(instrs, *val, src, to.ir_ty), to)]);
+                }
+                self.transmute_through_scratch(vals, src_ty, dst_ty, env, instrs)
+                    .map_err(|why| format!("unsupported MIR rvalue `{rv:?}`: {why}"))
             }
             Rvalue::Discriminant(place) => {
                 let enum_ty = self.mono(place.ty(self.body, self.tcx).ty);
@@ -1863,6 +1892,13 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             "abort" | "unreachable" => return Ok(None),
             "assume" => return Ok(Some(Vec::new())),
             "black_box" => return Ok(Some(self.eval_operand_leaves(args[0], env, instrs)?)),
+            "copy" => {
+                let (src, _) = self.eval_operand(args[0], env, instrs)?;
+                let (dst, _) = self.eval_operand(args[1], env, instrs)?;
+                let (count, _) = self.eval_operand(args[2], env, instrs)?;
+                self.copy_values(instrs, dst, args[0], src, count, true)?;
+                return Ok(Some(Vec::new()));
+            }
             "typed_swap_nonoverlapping" => {
                 let ty = self.pointee_ty(args[0])?;
                 let (a, _) = self.eval_operand(args[0], env, instrs)?;
@@ -1944,6 +1980,32 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 let count_ty = if unsigned.is_64() { IntTy::U64 } else { IntTy::U32 };
                 let counted = self.emit_cast(instrs, counted, unsigned, count_ty, false);
                 (self.emit_ctpop(instrs, counted, count_ty), int_scalar_info(IntTy::U32))
+            }
+            "ptr_offset_from" | "ptr_offset_from_unsigned" => {
+                let size = self.pointee_size(args[0])?;
+                if size == 0 {
+                    return Err(format!("`{name}` between pointers to a zero-sized type"));
+                }
+                let (b, _) = self.eval_operand(args[1], env, instrs)?;
+                let count_ty = if name == "ptr_offset_from" {
+                    IntTy::I32
+                } else {
+                    IntTy::U32
+                };
+                let bytes = self.emit_binary(instrs, BinOpV2::Sub, IntTy::U32, a, b);
+                let bytes = self.emit_cast(instrs, bytes, IntTy::U32, count_ty, false);
+                let count = if size == 1 {
+                    bytes
+                } else if size.is_power_of_two() {
+                    // The distance is a multiple of the size.
+                    let shr = if count_ty.is_signed() { BinOpV2::ShrS } else { BinOpV2::ShrU };
+                    let by = u64::from(size.trailing_zeros());
+                    self.emit_binary_const(instrs, shr, count_ty, bytes, by)
+                } else {
+                    let size = self.emit_const(instrs, count_ty, size);
+                    self.emit_div_rem(false, count_ty, bytes, size, instrs)
+                };
+                (count, int_scalar_info(count_ty))
             }
             "bswap" | "bitreverse" => {
                 let x = self.emit_cast(instrs, a, ty, unsigned, false);
@@ -2122,7 +2184,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             match &stmt.kind {
                 StatementKind::Assign(assign) => {
                     let (place, rv) = assign.as_ref();
-                    match self.place(place, &env, &mut instrs)? {
+                    match self.place_mut(place, &env, &mut instrs)? {
                         // A zero-sized value has nothing to compute.
                         PlaceRef::Leaves { shape, .. } if shape.leaf_count() == 0 => {}
                         PlaceRef::Leaves { first, shape } => {
@@ -2143,7 +2205,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                         return Err(format!("unsupported MIR statement `{:?}`", stmt.kind));
                     };
                     let discr = variants[variant_index.as_usize()].discr;
-                    match self.place(place, &env, &mut instrs)? {
+                    match self.place_mut(place, &env, &mut instrs)? {
                         PlaceRef::Leaves { first, .. } => {
                             let tag_val = self.emit_const(&mut instrs, tag, discr);
                             env.insert(first, tag_val);
@@ -2154,9 +2216,16 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                         }
                     }
                 }
-                // An optimization hint with no effect.
-                StatementKind::Intrinsic(hint)
-                    if matches!(**hint, NonDivergingIntrinsic::Assume(_)) => {}
+                StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
+                    // An optimization hint with no effect.
+                    NonDivergingIntrinsic::Assume(_) => {}
+                    NonDivergingIntrinsic::CopyNonOverlapping(copy) => {
+                        let (src, _) = self.eval_operand(&copy.src, &env, &mut instrs)?;
+                        let (dst, _) = self.eval_operand(&copy.dst, &env, &mut instrs)?;
+                        let (count, _) = self.eval_operand(&copy.count, &env, &mut instrs)?;
+                        self.copy_values(&mut instrs, dst, &copy.src, src, count, false)?;
+                    }
+                },
                 StatementKind::StorageLive(_)
                 | StatementKind::StorageDead(_)
                 | StatementKind::Nop
@@ -2174,12 +2243,16 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         let term = bb_data.terminator();
         let ir_term = match &term.kind {
             TerminatorKind::Return => {
-                let vals: Vec<u32> = self
-                    .local_leaves(RETURN_PLACE, &env, &mut instrs)?
-                    .into_iter()
-                    .map(|(val, _)| val)
-                    .collect();
                 let abi = self.ret_abi.clone();
+                let leaves = match abi {
+                    RetAbi::Memory => Vec::new(),
+                    _ => self.local_leaves(RETURN_PLACE, &env, &mut instrs)?,
+                };
+                let vals: Vec<u32> = leaves.iter().map(|&(val, _)| val).collect();
+                if let RetAbi::Indirect(_) = abi {
+                    let (base, _) = self.read_slot(self.ret_slot, &env, &mut instrs)?;
+                    self.store_leaf_slots(&mut instrs, MemAddr { base, offset: 0 }, &leaves);
+                }
                 TermV2::Return {
                     val: self.pack_ret(&abi, &vals, &mut instrs),
                 }
@@ -2395,6 +2468,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             } => {
                 let func_ty = self.mono(func.ty(body, tcx));
                 let ops: Vec<&Operand<'tcx>> = args.iter().map(|a| &a.node).collect();
+                let mut built_in_place = false;
                 // The leaves of the call's result, or `None` when it never returns.
                 let returned = match classify_callee(tcx, func_ty, target.is_none())? {
                     Callee::Panic => None,
@@ -2406,27 +2480,62 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                         if self.module.takes_sp[callee_idx as usize] {
                             call_args.push(self.callee_sp(&env, &mut instrs)?);
                         }
+                        let ret_ty = self.mono(destination.ty(body, tcx).ty);
+                        let abi = RetAbi::of_ty(tcx, ret_ty)?;
+                        let ret_area = match abi {
+                            RetAbi::Indirect(_) => {
+                                let area = self.ret_area(&env, &mut instrs)?;
+                                call_args.push(self.emit_addr(&mut instrs, area));
+                                Some(area)
+                            }
+                            // The callee builds the result where it is assigned.
+                            RetAbi::Memory => {
+                                let PlaceRef::Mem { addr, .. } =
+                                    self.place_mut(destination, &env, &mut instrs)?
+                                else {
+                                    return Err(format!(
+                                        "internal error: `{destination:?}` is not in memory"
+                                    ));
+                                };
+                                call_args.push(self.emit_addr(&mut instrs, addr));
+                                built_in_place = true;
+                                None
+                            }
+                            _ => None,
+                        };
+                        let mut scratch = 0;
                         for op in &ops {
+                            let ty = self.mono(op.ty(body, tcx));
+                            if mem::passed_in_memory(tcx, ty) {
+                                let at = self.operand_addr(op, &mut scratch, &env, &mut instrs)?;
+                                call_args.push(at);
+                                continue;
+                            }
                             for (v, _) in self.eval_operand_leaves(op, &env, &mut instrs)? {
                                 call_args.push(v);
                             }
                         }
-                        let ret_ty = self.mono(destination.ty(body, tcx).ty);
-                        let abi = RetAbi::of(lower_shape(tcx, ret_ty)?.leaves())?;
                         let dst = self.alloc_val(abi.ir_ty());
                         instrs.push(InstrV2::Call {
                             dst,
                             callee: callee_idx,
                             args: call_args,
                         });
-                        Some(self.unpack_ret(&abi, dst, &mut instrs))
+                        Some(match (&abi, ret_area) {
+                            (RetAbi::Indirect(infos), Some(area)) => {
+                                self.load_leaf_slots(&mut instrs, area, infos)
+                            }
+                            _ => self.unpack_ret(&abi, dst, &mut instrs),
+                        })
                     }
                     Callee::Intrinsic(name) => self.eval_intrinsic(&name, &ops, &env, &mut instrs)?,
                     Callee::Core(intr) => Some(self.eval_core_call(intr, &ops, &env, &mut instrs)?),
                 };
                 match (returned, target) {
                     (Some(vals), Some(target_bb)) => {
-                        self.assign_place(destination, vals, &mut env, &mut instrs)?;
+                        if !built_in_place {
+                            self.assign_place(destination, vals, &mut env, &mut instrs)?;
+                        }
                         let (tgt_ir, edge_args) =
                             self.edge(*target_bb, &env, &mut instrs)?;
                         TermV2::Jump {
@@ -2468,7 +2577,9 @@ fn lower_function_mir<'a, 'tcx>(
             }
             // Only the signature must be supported unconditionally; a local of another
             // type is an error where it is used, unless it lives in the frame.
-            Err(e) if local == RETURN_PLACE || local.as_usize() <= body.arg_count => {
+            Err(e) if local.as_usize() <= body.arg_count
+                && !mem::passed_in_memory(tcx, mono_in(tcx, instance, decl.ty)) =>
+            {
                 return Err(format!("signature local {local:?}: {e}"));
             }
             Err(e) => {
@@ -2478,24 +2589,44 @@ fn lower_function_mir<'a, 'tcx>(
             }
         }
     }
-    // The stack pointer is carried between blocks like the scalar of one more local.
+    // The stack pointer, the address a result in memory goes to and the addresses of the
+    // arguments passed in memory are carried between blocks like the scalars of one more
+    // local.
     let sp_slot = LocalSlot {
         local: Local::from_usize(body.local_decls.len()),
         leaf: 0,
     };
-    shapes.insert(sp_slot.local, Shape::Scalar(int_scalar_info(IntTy::U32)));
+    let ret_slot = LocalSlot {
+        local: sp_slot.local,
+        leaf: 1,
+    };
+    let arg_slot = |arg: Local| LocalSlot {
+        local: sp_slot.local,
+        leaf: 1 + arg.as_u32(),
+    };
+    let word = Shape::Scalar(int_scalar_info(IntTy::U32));
+    shapes.insert(sp_slot.local, Shape::Struct(vec![word; 2 + body.arg_count]));
     let leaves: HashMap<Local, Vec<ScalarInfo>> =
         shapes.iter().map(|(&l, s)| (l, s.leaves())).collect();
 
-    let ret_abi = RetAbi::of(leaves[&RETURN_PLACE].clone())?;
+    let ret_abi = RetAbi::of_ty(tcx, mono_in(tcx, instance, body.local_decls[RETURN_PLACE].ty))
+        .map_err(|e| format!("signature local {RETURN_PLACE:?}: {e}"))?;
     // The stack pointer, then one `MiniIR v2` parameter per scalar of every MIR argument.
     let mut param_slots: Vec<LocalSlot> = Vec::new();
     if takes_sp {
         param_slots.push(sp_slot);
     }
+    if ret_abi.takes_address() {
+        param_slots.push(ret_slot);
+    }
     for i in 1..=body.arg_count {
         let local = Local::from_usize(i);
-        param_slots.extend(slots_of(LocalSlot { local, leaf: 0 }, leaves[&local].len() as u32));
+        match leaves.get(&local) {
+            Some(scalars) => {
+                param_slots.extend(slots_of(LocalSlot { local, leaf: 0 }, scalars.len() as u32));
+            }
+            None => param_slots.push(arg_slot(local)),
+        }
     }
     let param_tys: Vec<IntTy> = param_slots
         .iter()
@@ -2519,6 +2650,7 @@ fn lower_function_mir<'a, 'tcx>(
         value_types: Vec::new(),
         consts: Vec::new(),
         sp_slot,
+        ret_slot,
         ret_abi,
         dry: None,
         defs: BTreeSet::new(),
@@ -2635,12 +2767,19 @@ fn lower_function_mir<'a, 'tcx>(
             let mut init = Vec::new();
             for local in frame_args {
                 let in_frame = plan.mem_locals[&local];
-                let count = ctx.leaves[&local].len() as u32;
+                let addr = ctx.frame_addr(in_frame, &init_env, &mut init)?;
+                let Some(count) = ctx.leaves.get(&local).map(|l| l.len() as u32) else {
+                    // The caller keeps the bytes it passed the address of.
+                    let (base, _) = ctx.read_slot(arg_slot(local), &init_env, &mut init)?;
+                    let layout = mem::layout_of(tcx, in_frame.ty)?;
+                    let (size, align) = (layout.size.bytes(), layout.align.bytes());
+                    ctx.copy_mem(&mut init, addr, MemAddr { base, offset: 0 }, size, align)?;
+                    continue;
+                };
                 let mut vals = Vec::with_capacity(count as usize);
                 for slot in slots_of(LocalSlot { local, leaf: 0 }, count) {
                     vals.push(ctx.read_slot(slot, &init_env, &mut init)?);
                 }
-                let addr = ctx.frame_addr(in_frame, &init_env, &mut init)?;
                 ctx.store_ty(&mut init, addr, in_frame.ty, vals)?;
             }
             let (target, args) = ctx.edge(START_BLOCK, &init_env, &mut init)?;
