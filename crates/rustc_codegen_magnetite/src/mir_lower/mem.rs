@@ -1857,16 +1857,33 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                             let scaled = self.mul_const(instrs, index, stride);
                             addr = match self.consts[scaled as usize] {
                                 Some(c) => addr.at(c),
-                                None => MemAddr {
-                                    base: self.emit_binary(
+                                None => {
+                                    let add = BinOpV2::Add;
+                                    let sum = self.emit_binary(
                                         instrs,
-                                        BinOpV2::Add,
+                                        add,
                                         IntTy::U32,
                                         addr.base,
                                         scaled,
-                                    ),
-                                    offset: addr.offset,
-                                },
+                                    );
+                                    // A checked index stays in its array.
+                                    // Offsets below the stack pointer wrap around.
+                                    let from = addr.offset as i32;
+                                    let bytes = array_len.and_then(|n| n.checked_mul(stride));
+                                    let bytes = bytes.and_then(|bytes| i32::try_from(bytes).ok());
+                                    if let Some(to) = bytes.and_then(|b| from.checked_add(b)) {
+                                        self.indexed.push(frame::Indexed {
+                                            sum,
+                                            base: addr.base,
+                                            array: (from, to),
+                                            stride: stride as i32,
+                                        });
+                                    }
+                                    MemAddr {
+                                        base: sum,
+                                        offset: addr.offset,
+                                    }
+                                }
                             };
                         }
                         ProjectionElem::ConstantIndex {

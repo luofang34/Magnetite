@@ -17,7 +17,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use magnetite_ir_v2::{eval_binop_v2, eval_cast_v2, BinOpV2, BlockV2, FunctionV2, InstrV2, TermV2};
 
-use super::frame::StackInfo;
+use super::frame::{Indexed, StackInfo};
 use super::inline::{join_blocks, map_instr, targets};
 use super::known::back_edges;
 
@@ -228,8 +228,8 @@ fn loops(f: &FunctionV2, ways_in: &[Vec<usize>]) -> Vec<Loop> {
 struct Rounds {
     first: usize,
     blocks: Vec<BlockV2>,
-    /// The values of the loop and each copy made of them.
-    copies: Vec<(u32, u32)>,
+    /// The values of each block written and the copies made of them.
+    copies: Vec<Vec<(u32, u32)>>,
     written: usize,
 }
 
@@ -264,10 +264,11 @@ fn copy_block(
     let mut known = Knowledge::new();
     // The value a sum made in this block adds a constant to, and the constant.
     let mut sums: HashMap<u32, (u32, u64)> = HashMap::new();
+    let mut copies = Vec::new();
     let mut copy = |f: &mut FunctionV2, value: u32, copy_of: &mut HashMap<u32, u32>| {
         let new = fresh(f, value);
         copy_of.insert(value, new);
-        rounds.copies.push((value, new));
+        copies.push((value, new));
         new
     };
     let mut params = Vec::with_capacity(old.params.len());
@@ -386,6 +387,7 @@ fn copy_block(
         TermV2::Trap => TermV2::Trap,
     };
     rounds.written += 1;
+    rounds.copies.push(copies);
     let block = BlockV2 {
         params,
         instrs,
@@ -494,19 +496,32 @@ fn write_out(f: &mut FunctionV2, info: &mut StackInfo, lp: &Loop, ways_in: &[Vec
         }
     }
     f.blocks.extend(rounds.blocks);
-    // A copy of a stack pointer is a stack pointer, with the same slots.
-    for (value, copy) in rounds.copies {
-        if info.taken.contains(&value) {
-            info.taken.push(copy);
+    // A copy of a stack pointer is a stack pointer, with the same slots, and a copy of a
+    // sum that indexes an array indexes the same array from the copy of its address.
+    for copies in rounds.copies {
+        let copy_of = |value: u32| copies.iter().find(|c| c.0 == value).map(|c| c.1);
+        for &(value, copy) in &copies {
+            if info.taken.contains(&value) {
+                info.taken.push(copy);
+            }
+            let slots: Vec<_> = info
+                .slots
+                .iter()
+                .filter(|s| s.0 == value)
+                .copied()
+                .collect();
+            let slots = slots.into_iter().map(|(_, from, to)| (copy, from, to));
+            info.slots.extend(slots);
+            let sums = info.indexed.iter().filter(|i| i.sum == value);
+            let sums: Vec<Indexed> = sums.copied().collect();
+            for indexed in sums {
+                info.indexed.push(Indexed {
+                    sum: copy,
+                    base: copy_of(indexed.base).unwrap_or(indexed.base),
+                    ..indexed
+                });
+            }
         }
-        let slots: Vec<_> = info
-            .slots
-            .iter()
-            .filter(|s| s.0 == value)
-            .copied()
-            .collect();
-        let slots = slots.into_iter().map(|(_, from, to)| (copy, from, to));
-        info.slots.extend(slots);
     }
     true
 }
@@ -881,5 +896,57 @@ mod tests {
         let stores = |i: &&InstrV2| matches!(i, InstrV2::Store { .. });
         let all = after.functions[0].blocks.iter().flat_map(|b| &b.instrs);
         assert_eq!(all.filter(stores).count(), 9);
+    }
+
+    /// A sum that indexes an array does in every round written out, from the copy the
+    /// round has of the address.
+    #[test]
+    fn a_sum_that_indexes_does_in_each_round() {
+        let mut b = Build::new();
+        let first = b.konst(0);
+        let (head, at_head) = b.block(3);
+        let (after, at_end) = b.block(1);
+        b.jump(head, &[0, 1, first]);
+        b.enter(head);
+        let base = b.op_const(BinOpV2::And, at_head[1], 0x30);
+        let index = b.op(BinOpV2::Xor, at_head[0], at_head[2]);
+        let index = b.op_const(BinOpV2::And, index, 12);
+        let sum = b.op(BinOpV2::Add, base, index);
+        let word = b.word(sum);
+        let total = b.op(BinOpV2::Add, at_head[0], word);
+        let next = b.op_const(BinOpV2::Add, at_head[2], 1);
+        let more = b.op_const(BinOpV2::LtU, next, 3);
+        b.branch(more, (head, &[total, at_head[1], next]), (after, &[total]));
+        b.enter(after);
+        b.ret(at_end[0]);
+        let before = b.module();
+        written(&before);
+
+        let indexed = Indexed {
+            sum,
+            base,
+            array: (0, 16),
+            stride: 4,
+        };
+        let mut info = StackInfo {
+            indexed: vec![indexed],
+            ..StackInfo::default()
+        };
+        let mut f = before.functions[0].clone();
+        assert!(write_out_loops(&mut f, &mut info));
+        assert_eq!(info.indexed.len(), 4);
+        for copy in &info.indexed[1..] {
+            assert_eq!((copy.array, copy.stride), (indexed.array, indexed.stride));
+            let made = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.instrs)
+                .find_map(|i| match *i {
+                    InstrV2::Binary { dst, op, lhs, .. } if dst == copy.sum => Some((op, lhs)),
+                    _ => None,
+                });
+            assert_eq!(made, Some((BinOpV2::Add, copy.base)));
+            assert_ne!((copy.sum, copy.base), (sum, base));
+        }
     }
 }
