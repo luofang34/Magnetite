@@ -38,6 +38,9 @@
 //!   reachable from them whose MIR is available (generic functions, trait methods,
 //!   `#[inline]` functions of `core`). Arguments beyond the registers' capacity are passed
 //!   in the caller's frame, except to a public function called from outside the module.
+//!   The body of a small function, or of one called once, takes the place of the call
+//!   (`inline`), and a function nothing outside the module can see is dropped once
+//!   nothing calls it.
 //! - Function pointers and trait objects behind `&` and `&mut`, closures among them: a
 //!   pointer to a function or to a vtable holds a number, and a call through one goes to a
 //!   generated function that calls the function of the module the number names
@@ -77,6 +80,7 @@ use rustc_target::spec::Arch;
 
 mod data;
 mod indirect;
+mod inline;
 mod mem;
 mod merge;
 use data::StaticData;
@@ -530,7 +534,6 @@ struct LoweredFn {
     /// Whether it holds the address of static data.
     uses_data: bool,
     uses_linear_mem: bool,
-    uses_trap: bool,
 }
 fn is_compilable_fn<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> bool {
     let def_id = local_def_id.to_def_id();
@@ -773,15 +776,15 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         lowered.push(Some(lowered_fn));
     }
     let (mut helper_functions, helper_names, helper_params, helper_rets) = helpers.finish();
-    let helpers_trap = helper_functions
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .any(|b| matches!(b.term, TermV2::Trap));
     let data = module_ctx.data.into_inner();
     let visible_fn = |idx: usize| {
         let local = fns[idx].2.def_id().as_local();
         local.is_some_and(|id| visible.is_reachable(id))
     };
+    let public: HashSet<String> = (0..fns.len())
+        .filter(|idx| visible_fn(*idx))
+        .map(|idx| fns[idx].0.clone())
+        .collect();
 
     // Which functions reach static data, through the calls they make.
     let callees_of = |f: &LoweredFn| -> Vec<usize> {
@@ -860,11 +863,9 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     let mut func_param_types = Vec::with_capacity(fns.len());
     let mut func_ret_types = Vec::with_capacity(fns.len());
     let mut uses_linear_mem = !data.is_empty();
-    let mut uses_trap = false;
     let named = fns.iter().map(|(name, _, _)| name.clone());
     let mut push = |name: String, lowered_fn: LoweredFn| {
         uses_linear_mem |= lowered_fn.uses_linear_mem;
-        uses_trap |= lowered_fn.uses_trap;
         functions.push(lowered_fn.func);
         func_names.push(name);
         func_param_types.push(lowered_fn.param_tys);
@@ -885,7 +886,6 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         functions.push(init);
     }
     for (name, body) in moved {
-        uses_trap |= body.uses_trap;
         functions.push(body.func);
         func_names.push(name);
         func_param_types.push(body.param_tys);
@@ -900,6 +900,25 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         &mut func_ret_types,
     );
 
+    // A function seen from outside the module stays, whatever becomes of the calls of it.
+    let mut kept: Vec<bool> = func_names
+        .iter()
+        .map(|name| public.contains(name))
+        .collect();
+    if !kept.contains(&true) {
+        kept[0] = true;
+    }
+    let dropped = inline::inline_calls(&mut functions, &kept, inline::Policy::Sized);
+    merge::drop_functions(
+        &dropped,
+        &mut functions,
+        &mut func_names,
+        &mut func_param_types,
+        &mut func_ret_types,
+    );
+    let traps = |f: &FunctionV2| f.blocks.iter().any(|b| matches!(b.term, TermV2::Trap));
+    let uses_trap = functions.iter().any(traps);
+
     let mem_size = if !data.is_empty() {
         data.end()
     } else if uses_stack {
@@ -912,7 +931,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         0
     };
 
-    let feature_flags = if uses_trap || helpers_trap {
+    let feature_flags = if uses_trap {
         MINI_IR_V2_FEATURE_TRAP
     } else {
         0
@@ -999,7 +1018,6 @@ fn entry_wrapper(
         stack_args: 0,
         uses_data: false,
         uses_linear_mem: true,
-        uses_trap: false,
     }
 }
 
@@ -1381,7 +1399,6 @@ struct FnLowerCtx<'a, 'tcx> {
     trap_block_idx: Option<u32>,
     uses_data: bool,
     uses_linear_mem: bool,
-    uses_trap: bool,
 }
 
 impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
@@ -2904,7 +2921,6 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
 impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
     /// The function's trap block, made on first use.
     fn trap_block(&mut self) -> u32 {
-        self.uses_trap = true;
         if self.dry.is_some() {
             return 0;
         }
@@ -3035,10 +3051,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 }
             }
             // Reaching it is undefined behavior, which a trap refines.
-            TerminatorKind::Unreachable => {
-                self.uses_trap = true;
-                TermV2::Trap
-            }
+            TerminatorKind::Unreachable => TermV2::Trap,
             TerminatorKind::Goto { target, .. } => {
                 let (tgt_ir, args) = self.edge(*target, &env, &mut instrs)?;
                 TermV2::Jump {
@@ -3307,10 +3320,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                             args: edge_args,
                         }
                     }
-                    _ => {
-                        self.uses_trap = true;
-                        TermV2::Trap
-                    }
+                    _ => TermV2::Trap,
                 }
             }
             other => {
@@ -3631,7 +3641,6 @@ fn lower_function_mir<'a, 'tcx>(
         trap_block_idx: None,
         uses_data: false,
         uses_linear_mem: false,
-        uses_trap: false,
     };
 
     // 1. What each block reads before assigning it, and what it assigns: a dry run of the
@@ -3796,7 +3805,6 @@ fn lower_function_mir<'a, 'tcx>(
         let ir_idx = ctx.bb_to_ir[&bb] as usize;
         let params = block_param_ids[ir_idx].clone();
         let (instrs, term) = if doomed.contains(&bb) {
-            ctx.uses_trap = true;
             (Vec::new(), TermV2::Trap)
         } else {
             let env: HashMap<LocalSlot, u32> = ctx.block_param_slots[ir_idx]
@@ -3829,6 +3837,5 @@ fn lower_function_mir<'a, 'tcx>(
         stack_args: stack_slots.len(),
         uses_data: ctx.uses_data,
         uses_linear_mem: ctx.uses_linear_mem,
-        uses_trap: ctx.uses_trap,
     })
 }
