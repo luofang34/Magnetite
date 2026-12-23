@@ -48,11 +48,15 @@
 //!   nothing calls it.
 //! - A local whose address is taken, an argument passed on the stack: bytes of the frame,
 //!   kept in values afterwards where no address that reaches them leaves the function's
-//!   sight (`frame`). Values and block parameters nothing reads are dropped (`prune`).
+//!   sight (`frame`). Values and block parameters nothing reads are dropped, and block
+//!   parameters that every edge gives the same value are one (`prune`).
 //! - A branch the edges into its block settle is a jump, and a value they pin down a
 //!   constant: each block parameter has the range its values lie in, each block the
 //!   comparisons of its parameters that earlier branches made (`known`). An index the
 //!   bound of its loop keeps inside the array is not checked.
+//! - Within a block, an operation made before is not made again, bytes loaded or stored
+//!   before are not loaded again while nothing can have written them, and the constants
+//!   in an address are added last, where the load or store holds them (`local`).
 //! - A branch on a comparison with zero, or on the equality of two values, tests the value
 //!   or the exclusive or of the two instead (`branch`).
 //! - Function pointers and trait objects behind `&` and `&mut`, closures among them: a
@@ -99,6 +103,7 @@ mod frame;
 mod indirect;
 mod inline;
 mod known;
+mod local;
 mod mem;
 mod prune;
 use data::StaticData;
@@ -999,12 +1004,14 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         prune::drop_unread(f);
         // A branch that went leaves less to know against in the blocks after it.
         for _ in 0..KNOWN_ROUNDS {
-            if std::env::var_os("MAGNETITE_NO_KNOWN").is_some() || !known::settle(f) {
+            if !known::settle(f) {
                 break;
             }
             prune::drop_unread(f);
             inline::join_blocks(f, &mut frame::StackInfo::default());
         }
+        local::share(f);
+        prune::drop_unread(f);
         // A condition the last round stopped testing may have been all that read another.
         while branch::test_values(f) {
             prune::drop_unread(f);
