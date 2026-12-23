@@ -536,10 +536,80 @@ fn schedule(
     }
 }
 
+/// The parameter words of the block that the not yet scheduled nodes under `root` read.
+fn params_read(arena: &Sym32Arena, root: Node, done: &[bool], out: &mut Vec<Node>) {
+    let mut seen = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match arena.nodes[n as usize] {
+            Sym32::Op { lhs, rhs, .. } if !done[n as usize] && !seen.contains(&n) => {
+                seen.push(n);
+                stack.extend([lhs, rhs]);
+            }
+            Sym32::ParamLo(_) | Sym32::ParamHi(_) if !out.contains(&n) => out.push(n),
+            _ => {}
+        }
+    }
+}
+
+/// The nodes block `index` ends in, in the order to schedule them: a word the block passes
+/// back to itself in the place of a parameter word it is computed from comes after the other
+/// readers of that word, so that it can take over the register; the condition of a branch
+/// comes last, so that nothing it is computed from has to outlive it.
+fn term_roots(
+    arena: &Sym32Arena,
+    term: &Term,
+    params: &[(Node, Option<Node>)],
+    index: usize,
+    done: &[bool],
+) -> Vec<Node> {
+    if matches!(term, Term::Trap | Term::Return(_)) {
+        return term.reads();
+    }
+    let param_words: Vec<Node> = params
+        .iter()
+        .flat_map(|&(lo, hi)| [Some(lo), hi])
+        .flatten()
+        .collect();
+    // Each word to compute, with the parameter words it reads and the one it replaces.
+    let mut pending: Vec<(Node, Vec<Node>, Option<Node>)> = Vec::new();
+    for edge in term.edges() {
+        for (i, &word) in edge.args.iter().enumerate() {
+            if pending.iter().any(|&(w, _, _)| w == word) {
+                continue;
+            }
+            let mut reads = Vec::new();
+            params_read(arena, word, done, &mut reads);
+            let replaced = param_words
+                .get(i)
+                .copied()
+                .filter(|p| edge.target == index && reads.contains(p));
+            pending.push((word, reads, replaced));
+        }
+    }
+    let mut roots = Vec::with_capacity(pending.len() + 1);
+    while !pending.is_empty() {
+        let free = |&(word, _, replaced): &(Node, Vec<Node>, Option<Node>)| {
+            let read_elsewhere = |p| {
+                pending
+                    .iter()
+                    .any(|(w, reads, _)| *w != word && reads.contains(&p))
+            };
+            !replaced.is_some_and(read_elsewhere)
+        };
+        let next = pending.iter().position(free).unwrap_or(0);
+        roots.push(pending.remove(next).0);
+    }
+    if let Term::BrIf { cond, .. } = term {
+        roots.push(*cond);
+    }
+    roots
+}
+
 /// Schedule a block: effects stay in IR order and every other node is computed right before
 /// the first effect or terminator that needs it, except that whatever was defined ahead of a
 /// call is computed ahead of it (so the result, not its operands, has to survive the call).
-fn plan_block(m: &ModuleV2, f: &FunctionV2, block: &BlockV2) -> Result<Dag, String> {
+fn plan_block(m: &ModuleV2, f: &FunctionV2, block: &BlockV2, index: usize) -> Result<Dag, String> {
     let mut arena = Sym32Arena { nodes: Vec::new() };
     let zero = intern32(&mut arena, Sym32::Const(0));
     let mem_base = intern32(&mut arena, Sym32::MemBase);
@@ -619,7 +689,7 @@ fn plan_block(m: &ModuleV2, f: &FunctionV2, block: &BlockV2) -> Result<Dag, Stri
             }
         }
     }
-    for r in term.reads() {
+    for r in term_roots(&arena, &term, &params, index, &done) {
         schedule(&arena, r, &mut done, &mut computed_at, &mut steps);
     }
 
@@ -1479,7 +1549,8 @@ fn codegen_function(m: &ModuleV2, f: &FunctionV2) -> Result<FuncCode, String> {
     let dags = f
         .blocks
         .iter()
-        .map(|block| plan_block(m, f, block))
+        .enumerate()
+        .map(|(index, block)| plan_block(m, f, block, index))
         .collect::<Result<Vec<_>, String>>()?;
     let cfg = Cfg::new(f);
     let param_locs = assign_param_locs(f, has_mem, &dags, &cfg);
