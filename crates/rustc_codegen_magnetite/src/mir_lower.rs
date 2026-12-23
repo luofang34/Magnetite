@@ -5,10 +5,10 @@
 //! - Scalars: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64`, `usize`, `isize`, `bool`, `char`.
 //! - By-value tuples, structs, closures and enums (`Option`, `Ordering`, user enums), spread
 //!   over one SSA value per scalar they contain (`Shape`); an enum carries its discriminant
-//!   in a tag value of its own. A function's aggregate parameters become one `MiniIR v2`
-//!   parameter per scalar. An aggregate result of at most 64 bits is packed into the one
-//!   value a `MiniIR v2` function returns; a wider one is stored at an address the caller
-//!   passes (`RetAbi`).
+//!   in a tag value of its own, whichever way rustc encodes it in the enum's bytes. A
+//!   function's aggregate parameters become one `MiniIR v2` parameter per scalar. An
+//!   aggregate result of at most 64 bits is packed into the one value a `MiniIR v2` function
+//!   returns; a wider one is stored at an address the caller passes (`RetAbi`).
 //! - References and raw pointers, as `IntTy::U32` byte offsets in `MiniIR v2` linear memory
 //!   (followed by the length for a slice or `str`). What they point to is loaded and stored
 //!   at rustc's layout of its type (`*ptr`, `*ptr = v`, fields, `ptr::read`, `ptr::write`,
@@ -37,10 +37,14 @@
 //!   reachable from them whose MIR is available (generic functions, trait methods,
 //!   `#[inline]` functions of `core`). Arguments beyond the registers' capacity are passed
 //!   in the caller's frame, except to a public function called from outside the module.
-//! - Any unsupported construct (floats, 128-bit integers, statics and pointer constants,
-//!   indirect calls, heap allocation, unwinding, FFI calls, etc.) fails compilation cleanly
-//!   with a descriptive diagnostic rather than silently miscompiling.
+//! - String literals, promoted constants and statics that cannot change: they are in linear
+//!   memory above the stack, written at each call of a public function that can reach them
+//!   (`data`).
+//! - Any unsupported construct (floats, 128-bit integers, statics that can change, trait
+//!   objects, indirect calls, heap allocation, unwinding, FFI calls, etc.) fails compilation
+//!   cleanly with a descriptive diagnostic rather than silently miscompiling.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::arith_helpers::{unsigned_for, ArithHelpers, ArithKind};
@@ -63,7 +67,9 @@ use rustc_middle::ty::{
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_target::spec::Arch;
 
+mod data;
 mod mem;
+use data::StaticData;
 use mem::{FramePlan, MemAddr};
 
 /// Default linear memory size (bytes) when a crate uses pointer loads/stores and
@@ -460,6 +466,8 @@ struct LoweredFn {
     ret_ty: IntTy,
     /// Arguments the function finds at its stack pointer instead of in parameters.
     stack_args: usize,
+    /// Whether it holds the address of static data.
+    uses_data: bool,
     uses_linear_mem: bool,
     uses_trap: bool,
 }
@@ -498,6 +506,12 @@ const MAX_FUNCTIONS: usize = 4096;
 /// Lower every non-generic, non-diverging `fn` in the current crate, and every function
 /// instance they reach, to a single `ModuleV2`.
 pub fn lower_crate_to_miniir_v2<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
+    // A refusal that names a type may be recovered from, and rustc insists that a trimmed
+    // path is only ever printed in a diagnostic.
+    rustc_middle::ty::print::with_no_trimmed_paths!(lower_crate(tcx))
+}
+
+fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     let target = &tcx.sess.target;
     let ptr_bits = tcx.data_layout.pointer_size().bits();
     let endian = tcx.data_layout.endian;
@@ -612,6 +626,7 @@ pub fn lower_crate_to_miniir_v2<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate,
         funcs,
         takes_sp,
         stack_base,
+        data: RefCell::new(StaticData::new(stack_top)),
     };
 
     // Helper indices start after every lowered function, so `funcs` and `entry_func: 0`
@@ -630,43 +645,118 @@ pub fn lower_crate_to_miniir_v2<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate,
                 .map_err(|e| format!("in function `{shown}`: {e}"))?;
         lowered.push(Some(lowered_fn));
     }
-    for idx in 0..own_fns {
-        if let Some(inner) = wrapped[idx] {
-            let inner_fn = lowered[inner as usize].as_ref().expect("lowered above");
-            if inner_fn.stack_args > 0 {
-                return Err(format!(
-                    "public function `{}` takes more argument words than the {MAX_PARAM_WORDS} \
-                     a call from outside the module can pass",
-                    fns[idx].1
-                ));
+    let (helper_functions, helper_names, helper_params, helper_rets) = helpers.finish();
+    let data = module_ctx.data.into_inner();
+    let visible_fn =
+        |idx: usize| fns[idx].2.def_id().as_local().is_some_and(|id| visible.is_reachable(id));
+
+    // Which functions reach static data, through the calls they make.
+    let callees_of = |f: &LoweredFn| -> Vec<usize> {
+        let instrs = f.func.blocks.iter().flat_map(|b| &b.instrs);
+        instrs
+            .filter_map(|i| match i {
+                InstrV2::Call { callee, .. } => Some(*callee as usize),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut reaches_data: Vec<bool> =
+        lowered.iter().map(|f| f.as_ref().is_some_and(|f| f.uses_data)).collect();
+    loop {
+        let mut changed = false;
+        for idx in 0..lowered.len() {
+            let Some(f) = &lowered[idx] else { continue };
+            let reaches = |c: usize| reaches_data.get(c).copied().unwrap_or(false);
+            if !reaches_data[idx] && callees_of(f).into_iter().any(reaches) {
+                reaches_data[idx] = true;
+                changed = true;
             }
-            lowered[idx] = Some(stack_wrapper(&fns[idx].0, inner, inner_fn, stack_top));
         }
+        if !changed {
+            break;
+        }
+    }
+    // After the functions of `fns` and the helpers: the function that writes the data, then
+    // the bodies of the public functions that call it first.
+    let data_init = (!data.is_empty()).then(|| (fns.len() + helper_functions.len()) as u32);
+    let mut moved: Vec<(String, LoweredFn)> = Vec::new();
+    for idx in 0..own_fns {
+        let (inner, stack) = match wrapped[idx] {
+            Some(inner) => (inner as usize, Some(stack_top)),
+            None if reaches_data[idx] && visible_fn(idx) => {
+                // Calls inside the module go to the body, not through the wrapper.
+                let body_idx = fns.len() + helper_functions.len() + 1 + moved.len();
+                for f in lowered.iter_mut().flatten() {
+                    for instr in f.func.blocks.iter_mut().flat_map(|b| &mut b.instrs) {
+                        if let InstrV2::Call { callee, .. } = instr {
+                            if *callee as usize == idx {
+                                *callee = body_idx as u32;
+                            }
+                        }
+                    }
+                }
+                let mut body = lowered[idx].take().expect("lowered above");
+                let name = format!("{}.body", fns[idx].0);
+                body.func.name = name.as_bytes().to_vec();
+                let wrapper = entry_wrapper(&fns[idx].0, body_idx as u32, &body, None, data_init);
+                moved.push((name, body));
+                lowered[idx] = Some(wrapper);
+                continue;
+            }
+            None => continue,
+        };
+        let inner_fn = lowered[inner].as_ref().expect("lowered above");
+        if inner_fn.stack_args > 0 {
+            return Err(format!(
+                "public function `{}` takes more argument words than the {MAX_PARAM_WORDS} \
+                 a call from outside the module can pass",
+                fns[idx].1
+            ));
+        }
+        let init = data_init.filter(|_| reaches_data[inner]);
+        lowered[idx] = Some(entry_wrapper(&fns[idx].0, inner as u32, inner_fn, stack, init));
     }
 
     let mut functions = Vec::with_capacity(fns.len());
     let mut func_names = Vec::with_capacity(fns.len());
     let mut func_param_types = Vec::with_capacity(fns.len());
     let mut func_ret_types = Vec::with_capacity(fns.len());
-    let mut uses_linear_mem = false;
+    let mut uses_linear_mem = !data.is_empty();
     let mut uses_trap = false;
-    for (lowered_fn, (name, _, _)) in lowered.into_iter().zip(&fns) {
-        let lowered_fn = lowered_fn.expect("every function lowered");
+    let named = fns.iter().map(|(name, _, _)| name.clone());
+    let mut push = |name: String, lowered_fn: LoweredFn| {
         uses_linear_mem |= lowered_fn.uses_linear_mem;
         uses_trap |= lowered_fn.uses_trap;
         functions.push(lowered_fn.func);
-        func_names.push(name.clone());
+        func_names.push(name);
         func_param_types.push(lowered_fn.param_tys);
         func_ret_types.push(lowered_fn.ret_ty);
+    };
+    for (lowered_fn, name) in lowered.into_iter().zip(named) {
+        push(name, lowered_fn.expect("every function lowered"));
     }
-
-    let (helper_functions, helper_names, helper_params, helper_rets) = helpers.finish();
     functions.extend(helper_functions);
     func_names.extend(helper_names);
     func_param_types.extend(helper_params);
     func_ret_types.extend(helper_rets);
+    if data_init.is_some() {
+        let init = data.init_fn();
+        func_names.push(String::from_utf8_lossy(&init.name).into_owned());
+        func_param_types.push(Vec::new());
+        func_ret_types.push(init.ret_ty);
+        functions.push(init);
+    }
+    for (name, body) in moved {
+        uses_trap |= body.uses_trap;
+        functions.push(body.func);
+        func_names.push(name);
+        func_param_types.push(body.param_tys);
+        func_ret_types.push(body.ret_ty);
+    }
 
-    let mem_size = if uses_stack {
+    let mem_size = if !data.is_empty() {
+        data.end()
+    } else if uses_stack {
         stack_top
     } else if let Some(size) = caller_mem {
         size
@@ -706,28 +796,49 @@ pub fn lower_crate_to_miniir_v2<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate,
 
 /// The function called `name` from outside the module: it calls function `inner`, which
 /// takes the stack pointer first, with the top of the stack.
-fn stack_wrapper(name: &str, inner: u32, inner_fn: &LoweredFn, stack_top: u32) -> LoweredFn {
-    let param_tys: Vec<IntTy> = inner_fn.param_tys[1..].to_vec();
+fn entry_wrapper(
+    name: &str,
+    inner: u32,
+    inner_fn: &LoweredFn,
+    stack_top: Option<u32>,
+    data_init: Option<u32>,
+) -> LoweredFn {
+    let param_tys: Vec<IntTy> = inner_fn.param_tys[usize::from(stack_top.is_some())..].to_vec();
     let n = param_tys.len() as u32;
     let mut value_types = param_tys.clone();
-    value_types.extend([IntTy::U32, inner_fn.ret_ty]);
-    let mut args = vec![n];
+    let mut instrs = Vec::new();
+    let mut value = |ty: IntTy| {
+        value_types.push(ty);
+        value_types.len() as u32 - 1
+    };
+    if let Some(callee) = data_init {
+        instrs.push(InstrV2::Call {
+            dst: value(IntTy::U32),
+            callee,
+            args: Vec::new(),
+        });
+    }
+    let mut args = Vec::new();
+    if let Some(top) = stack_top {
+        let dst = value(IntTy::U32);
+        instrs.push(InstrV2::Const {
+            dst,
+            ty: IntTy::U32,
+            val: u64::from(top),
+        });
+        args.push(dst);
+    }
     args.extend(0..n);
+    let result = value(inner_fn.ret_ty);
+    instrs.push(InstrV2::Call {
+        dst: result,
+        callee: inner,
+        args,
+    });
     let block = BlockV2 {
         params: (0..n).collect(),
-        instrs: vec![
-            InstrV2::Const {
-                dst: n,
-                ty: IntTy::U32,
-                val: u64::from(stack_top),
-            },
-            InstrV2::Call {
-                dst: n + 1,
-                callee: inner,
-                args,
-            },
-        ],
-        term: TermV2::Return { val: n + 1 },
+        instrs,
+        term: TermV2::Return { val: result },
     };
     LoweredFn {
         func: FunctionV2 {
@@ -740,6 +851,7 @@ fn stack_wrapper(name: &str, inner: u32, inner_fn: &LoweredFn, stack_top: u32) -
         param_tys,
         ret_ty: inner_fn.ret_ty,
         stack_args: 0,
+        uses_data: false,
         uses_linear_mem: true,
         uses_trap: false,
     }
@@ -1072,6 +1184,8 @@ struct ModuleCtx<'tcx> {
     takes_sp: Vec<bool>,
     /// The lowest address of the stack.
     stack_base: u32,
+    /// The constants the functions lowered so far keep in linear memory.
+    data: RefCell<StaticData>,
 }
 
 struct FnLowerCtx<'a, 'tcx> {
@@ -1106,6 +1220,7 @@ struct FnLowerCtx<'a, 'tcx> {
     extra_blocks: Vec<BlockV2>,
     extra_base: u32,
     trap_block_idx: Option<u32>,
+    uses_data: bool,
     uses_linear_mem: bool,
     uses_trap: bool,
 }
@@ -1337,6 +1452,25 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
     }
 
     /// The leaves of constant `val` of type `ty`, whose shape is `shape`.
+    /// The address of allocation `id` in the module's static data.
+    fn static_address(&mut self, id: mir::interpret::AllocId) -> Result<u32, String> {
+        self.uses_data = true;
+        self.module.data.borrow_mut().address(self.tcx, id)
+    }
+
+    /// `len` bytes of allocation `id` from `offset`, as they are in linear memory.
+    fn static_bytes(
+        &mut self,
+        id: mir::interpret::AllocId,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, String> {
+        let (bytes, pointers) =
+            self.module.data.borrow_mut().alloc_bytes(self.tcx, id, offset, len)?;
+        self.uses_data |= pointers;
+        Ok(bytes)
+    }
+
     fn const_leaves(
         &mut self,
         val: ConstValue,
@@ -1348,6 +1482,35 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         let unreadable = || format!("could not evaluate MIR constant of type `{ty:?}`");
         if shape.leaf_count() == 0 {
             return Ok(());
+        }
+        if matches!(ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..)) {
+            // A pointer into an allocation, which joins the module's static data; or the
+            // pointer's own words, read from the allocation that holds them.
+            let words: Vec<u64> = match val {
+                ConstValue::Scalar(mir::interpret::Scalar::Ptr(ptr, _)) => {
+                    let (prov, offset) = ptr.prov_and_relative_offset();
+                    let base = self.static_address(prov.alloc_id())?;
+                    vec![u64::from(base) + offset.bytes()]
+                }
+                ConstValue::Slice { alloc_id, meta } => {
+                    vec![u64::from(self.static_address(alloc_id)?), meta]
+                }
+                ConstValue::Indirect { alloc_id, offset } => {
+                    let len = 4 * u64::from(shape.leaf_count());
+                    self.static_bytes(alloc_id, offset.bytes(), len)?
+                        .chunks(4)
+                        .map(|w| u64::from(u32::from_le_bytes(w.try_into().unwrap())))
+                        .collect()
+                }
+                // An address that is a plain integer.
+                _ => Vec::new(),
+            };
+            if !words.is_empty() {
+                for (word, info) in words.into_iter().zip(shape.leaves()) {
+                    out.push((self.emit_const(instrs, info.ir_ty, word), info));
+                }
+                return Ok(());
+            }
         }
         if let Shape::Scalar(info) = shape {
             let bits = mir::Const::Val(val, ty)
@@ -1402,19 +1565,13 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 let ty = konst.ty();
                 let typing_env = ty::TypingEnv::fully_monomorphized();
                 let shape = lower_shape(self.tcx, ty)?;
-                if matches!(ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
-                    && konst.try_eval_bits(self.tcx, typing_env).is_none()
-                {
-                    return Err(format!(
-                        "pointer constant `{c:?}` needs static data in linear memory"
-                    ));
-                }
                 let mut out = Vec::new();
-                if let Shape::Scalar(info) = shape {
-                    let bits = konst
-                        .try_eval_bits(self.tcx, typing_env)
-                        .ok_or_else(|| format!("could not evaluate MIR constant `{c:?}`"))?;
-                    out.push((self.emit_const(instrs, info.ir_ty, bits as u64), info));
+                let bits = match shape {
+                    Shape::Scalar(_) => konst.try_eval_bits(self.tcx, typing_env),
+                    _ => None,
+                };
+                if let (Shape::Scalar(info), Some(bits)) = (&shape, bits) {
+                    out.push((self.emit_const(instrs, info.ir_ty, bits as u64), *info));
                 } else if shape.leaf_count() > 0 {
                     let val = konst
                         .eval(self.tcx, typing_env, c.span)
@@ -1500,6 +1657,11 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     let unsigned = unsigned_for(info.ir_ty);
                     let x = self.emit_cast(instrs, val, info.ir_ty, unsigned, false);
                     let mut x = self.emit_cast(instrs, x, unsigned, *ty, false);
+                    if info.is_bool {
+                        // The `bool` of a variant an enum is not in may hold, once loaded
+                        // from memory, the bytes of the variant it is in.
+                        x = self.emit_binary_const(instrs, BinOpV2::And, *ty, x, 1);
+                    }
                     if shift > 0 {
                         x = self.emit_binary_const(instrs, BinOpV2::Shl, *ty, x, u64::from(shift));
                     }
@@ -2765,6 +2927,7 @@ fn lower_function_mir<'a, 'tcx>(
         extra_blocks: Vec::new(),
         extra_base: first_ir + reachable.len() as u32,
         trap_block_idx: None,
+        uses_data: false,
         uses_linear_mem: false,
         uses_trap: false,
     };
@@ -2962,6 +3125,7 @@ fn lower_function_mir<'a, 'tcx>(
         func,
         param_tys,
         stack_args: stack_slots.len(),
+        uses_data: ctx.uses_data,
         uses_linear_mem: ctx.uses_linear_mem,
         uses_trap: ctx.uses_trap,
     })

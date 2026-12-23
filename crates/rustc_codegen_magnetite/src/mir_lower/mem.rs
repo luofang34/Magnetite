@@ -106,12 +106,25 @@ impl MemAddr {
     }
 }
 
+/// How the tag of an enum that has none of its own is read from the scalar in its slot:
+/// the values from `start` up, at the width of the slot, stand for the variants `first` to
+/// `last`, and any other value is a field of variant `untagged`.
+#[derive(Clone, Copy)]
+struct Niche {
+    start: u64,
+    first: u64,
+    last: u64,
+    untagged: u64,
+}
+
 /// Where one leaf of a type's `Shape` sits in a value of that type in memory.
 struct MemLeaf {
     /// Offset, width and whether a load sign-extends; `None` for a leaf memory does not
     /// hold, whose value is `fixed` (the tag of an enum laid out as its only variant).
     slot: Option<(u32, MemWidth, bool)>,
     fixed: u64,
+    /// For a tag that the slot holds in this encoding instead of as itself.
+    niche: Option<Niche>,
     info: ScalarInfo,
     /// The enum variants around the leaf whose fields share their bytes with another
     /// variant's: the index of each enum's tag leaf, and the variant's discriminant.
@@ -511,6 +524,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         let word = |offset: u32, info: ScalarInfo, guards: &[(usize, u64)]| MemLeaf {
             slot: Some((offset, MemWidth::Word, false)),
             fixed: 0,
+            niche: None,
             info,
             guards: guards.to_vec(),
         };
@@ -525,6 +539,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 out.push(MemLeaf {
                     slot: Some((base, width, signed)),
                     fixed: 0,
+                    niche: None,
                     info: *info,
                     guards: guards.clone(),
                 });
@@ -573,6 +588,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                         out.push(MemLeaf {
                             slot: None,
                             fixed: 0,
+                            niche: None,
                             info,
                             guards: Vec::new(),
                         });
@@ -581,17 +597,40 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 match &layout.variants {
                     Variants::Multiple {
                         tag: tag_scalar,
-                        tag_encoding: TagEncoding::Direct,
+                        tag_encoding,
                         tag_field,
                         ..
                     } => {
-                        let Primitive::Int(int, signed) = tag_scalar.primitive() else {
-                            return Err(unsupported_ty(ty));
+                        let niche = match tag_encoding {
+                            TagEncoding::Direct => None,
+                            TagEncoding::Niche {
+                                untagged_variant,
+                                niche_variants,
+                                niche_start,
+                            } => {
+                                // The decoding counts variants, so they must be their own
+                                // discriminants.
+                                let counted =
+                                    variants.iter().zip(0u64..).all(|(v, i)| v.discr == i);
+                                let start = u64::try_from(*niche_start).ok().filter(|_| counted);
+                                Some(Niche {
+                                    start: start.ok_or_else(|| unsupported_ty(ty))?,
+                                    first: niche_variants.start.as_u32().into(),
+                                    last: niche_variants.last.as_u32().into(),
+                                    untagged: untagged_variant.as_u32().into(),
+                                })
+                            }
                         };
+                        // An integer, the `bool` that tells two variants apart, or the
+                        // scalar a niche is in.
+                        let signed = niche.is_none()
+                            && matches!(tag_scalar.primitive(), Primitive::Int(_, true));
+                        let width = mem_width(tag_scalar.size(&tcx).bytes())?;
                         let at = base + layout.fields.offset(tag_field.as_usize()).bytes() as u32;
                         out.push(MemLeaf {
-                            slot: Some((at, mem_width(int.size().bytes())?, signed)),
+                            slot: Some((at, width, signed)),
                             fixed: 0,
+                            niche,
                             info: tag_info,
                             guards: guards.clone(),
                         });
@@ -620,6 +659,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                         out.push(MemLeaf {
                             slot: None,
                             fixed: variants.get(only).map_or(0, |v| v.discr),
+                            niche: None,
                             info: tag_info,
                             guards: Vec::new(),
                         });
@@ -641,11 +681,6 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                         for variant in variants {
                             absent(&variant.fields, out);
                         }
-                    }
-                    Variants::Multiple { .. } => {
-                        return Err(format!(
-                            "enum `{ty}`, whose layout has no tag of its own, in linear memory"
-                        ));
                     }
                 }
             }
@@ -683,17 +718,68 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
     ) -> Result<Vec<(u32, ScalarInfo)>, String> {
         let mut out = Vec::new();
         for leaf in self.leaves_of(ty)? {
-            let ir_ty = leaf.info.ir_ty;
-            let val = match leaf.slot {
-                None => self.emit_const(instrs, ir_ty, leaf.fixed),
-                Some((offset, width, signed)) => {
-                    let at = addr.at(u64::from(offset));
-                    self.load_at(instrs, at, width, signed, ir_ty, align)
-                }
-            };
-            out.push((val, leaf.info));
+            out.push((self.load_leaf(instrs, addr, &leaf, align), leaf.info));
         }
         Ok(out)
+    }
+
+    /// The value of `leaf` in the value at `addr`, which is aligned to `align`.
+    fn load_leaf(
+        &mut self,
+        instrs: &mut Vec<InstrV2>,
+        addr: MemAddr,
+        leaf: &MemLeaf,
+        align: u64,
+    ) -> u32 {
+        let ir_ty = leaf.info.ir_ty;
+        let Some((offset, width, signed)) = leaf.slot else {
+            return self.emit_const(instrs, ir_ty, leaf.fixed);
+        };
+        let at = addr.at(u64::from(offset));
+        let Some(niche) = leaf.niche else {
+            return self.load_at(instrs, at, width, signed, ir_ty, align);
+        };
+        let wide = width_ty(width);
+        let held = self.load_at(instrs, at, width, false, wide, align);
+        let count = niche.last - niche.first + 1;
+        if count == 1 {
+            // One value of the niche stands for one variant.
+            let other = self.emit_binary_const(instrs, BinOpV2::Ne, wide, held, niche.start);
+            if (niche.first, niche.untagged) == (0, 1) {
+                return self.emit_cast(instrs, other, IntTy::U32, ir_ty, false);
+            }
+            let is = self.emit_binary_const(instrs, BinOpV2::Xor, IntTy::U32, other, 1);
+            return self.select_const(instrs, is, niche.first, niche.untagged, ir_ty);
+        }
+        let start = self.emit_const(instrs, wide, niche.start);
+        let rel = self.emit_binary(instrs, BinOpV2::Sub, wide, held, start);
+        let is = self.emit_binary_const(instrs, BinOpV2::LtU, wide, rel, count);
+        let rel = self.emit_cast(instrs, rel, wide, IntTy::U32, false);
+        let variant = self.emit_binary_const(instrs, BinOpV2::Add, IntTy::U32, rel, niche.first);
+        // `untagged` unless the value is in the niche.
+        let untagged = self.emit_const(instrs, IntTy::U32, niche.untagged);
+        let zero = self.emit_const(instrs, IntTy::U32, 0);
+        let mask = self.emit_binary(instrs, BinOpV2::Sub, IntTy::U32, zero, is);
+        let diff = self.emit_binary(instrs, BinOpV2::Xor, IntTy::U32, untagged, variant);
+        let diff = self.emit_binary(instrs, BinOpV2::And, IntTy::U32, diff, mask);
+        let val = self.emit_binary(instrs, BinOpV2::Xor, IntTy::U32, untagged, diff);
+        self.emit_cast(instrs, val, IntTy::U32, ir_ty, false)
+    }
+
+    /// `then` where the `U32` `cond` is one and `otherwise` where it is zero, as a `ty`.
+    fn select_const(
+        &mut self,
+        instrs: &mut Vec<InstrV2>,
+        cond: u32,
+        then: u64,
+        otherwise: u64,
+        ty: IntTy,
+    ) -> u32 {
+        let zero = self.emit_const(instrs, IntTy::U32, 0);
+        let mask = self.emit_binary(instrs, BinOpV2::Sub, IntTy::U32, zero, cond);
+        let diff = self.emit_binary_const(instrs, BinOpV2::And, IntTy::U32, mask, then ^ otherwise);
+        let val = self.emit_binary_const(instrs, BinOpV2::Xor, IntTy::U32, diff, otherwise);
+        self.emit_cast(instrs, val, IntTy::U32, ty, false)
     }
 
     /// Load a scalar of `width` at `addr` as a `ty`, in pieces no wider than `align`.
@@ -877,16 +963,8 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             return Err(format!("discriminant of `{ty}`, which is not an enum"));
         }
         let leaves = self.leaves_of(ty)?;
-        let tag = &leaves[0];
-        let ir_ty = tag.info.ir_ty;
-        let val = match tag.slot {
-            None => self.emit_const(instrs, ir_ty, tag.fixed),
-            Some((offset, width, signed)) => {
-                let at = self.emit_addr(instrs, addr.at(u64::from(offset)));
-                self.emit_load(instrs, at, width, signed, ir_ty)
-            }
-        };
-        Ok((val, ir_ty))
+        let val = self.load_leaf(instrs, addr, &leaves[0], u64::MAX);
+        Ok((val, leaves[0].info.ir_ty))
     }
 
     /// Store `discr` as the tag of the enum `ty` at `addr`.
@@ -902,9 +980,12 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             // `discr` is held at the type of the tag leaf, which may be narrower.
             let tag_ty = leaves[0].info.ir_ty;
             let spare = 64 - tag_ty.bit_width();
-            let discr = match tag_ty.is_signed() {
-                true => ((discr << spare) as i64 >> spare) as u64,
-                false => discr,
+            let discr = match (leaves[0].niche, tag_ty.is_signed()) {
+                // The fields of the untagged variant say that it is the one.
+                (Some(niche), _) if discr == niche.untagged => return Ok(()),
+                (Some(niche), _) => niche.start.wrapping_add(discr - niche.first),
+                (None, true) => ((discr << spare) as i64 >> spare) as u64,
+                (None, false) => discr,
             };
             let val = self.emit_const(instrs, width_ty(width), discr);
             let at = self.emit_addr(instrs, addr.at(u64::from(offset)));
@@ -945,42 +1026,81 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         for (leaf, &(val, info)) in leaves.iter().zip(&vals) {
             coerced.push(self.coerce(instrs, val, info, leaf.info.ir_ty));
         }
-        for (i, leaf) in leaves.iter().enumerate() {
+        // A niche is among the bytes of a field, so its tag is stored after the fields; and
+        // after the tag of an enum in that field, which may use the same bytes and whose
+        // leaves come later.
+        let fields_then_niches = (0..leaves.len())
+            .filter(|&i| leaves[i].niche.is_none())
+            .chain(
+                (0..leaves.len())
+                    .rev()
+                    .filter(|&i| leaves[i].niche.is_some()),
+            );
+        for i in fields_then_niches {
+            let leaf = &leaves[i];
             let Some((offset, width, _)) = leaf.slot else {
                 continue;
             };
-            // Which variants the leaf is live in, as far as the tags are not constants.
-            let mut conds = Vec::new();
+            // What must hold for the leaf to be stored, as far as the tags are not
+            // constants: every variant around it is the one its enum is in.
+            let mut conds: Vec<u32> = Vec::new();
             let mut inactive = false;
             for &(tag, discr) in &leaf.guards {
+                let tag_ty = leaves[tag].info.ir_ty;
                 match self.consts[coerced[tag] as usize] {
                     Some(c) if c == discr => {}
                     Some(_) => inactive = true,
-                    None => conds.push((coerced[tag], leaves[tag].info.ir_ty, discr)),
+                    None => conds.push(self.emit_binary_const(
+                        instrs,
+                        BinOpV2::Eq,
+                        tag_ty,
+                        coerced[tag],
+                        discr,
+                    )),
                 }
+            }
+            let mut val_ty = leaf.info.ir_ty;
+            let mut val = coerced[i];
+            if let Some(niche) = leaf.niche {
+                // The tag of any variant but the untagged one, whose fields stay.
+                let wide = width_ty(width);
+                let first = niche.start.wrapping_sub(niche.first);
+                match self.consts[val as usize] {
+                    Some(c) if c == niche.untagged => inactive = true,
+                    Some(c) => val = self.emit_const(instrs, wide, first.wrapping_add(c)),
+                    None => {
+                        let tagged = self.emit_binary_const(
+                            instrs,
+                            BinOpV2::Ne,
+                            val_ty,
+                            val,
+                            niche.untagged,
+                        );
+                        conds.push(tagged);
+                        let unsigned = unsigned_for(val_ty);
+                        let tag = self.emit_cast(instrs, val, val_ty, unsigned, false);
+                        let tag = self.emit_cast(instrs, tag, unsigned, wide, false);
+                        val = self.emit_binary_const(instrs, BinOpV2::Add, wide, tag, first);
+                    }
+                }
+                val_ty = wide;
             }
             if inactive {
                 continue;
             }
-            let mut val_ty = leaf.info.ir_ty;
-            let mut val = coerced[i];
             if width.bits() > val_ty.bit_width() {
                 val = self.emit_cast(instrs, val, val_ty, width_ty(width), val_ty.is_signed());
                 val_ty = width_ty(width);
             }
             let at = addr.at(u64::from(offset));
-            if !conds.is_empty() {
-                // The bytes belong to another variant unless every tag matches: keep them.
+            if let Some(all) = conds
+                .into_iter()
+                .reduce(|acc, cond| self.emit_binary(instrs, BinOpV2::And, IntTy::U32, acc, cond))
+            {
+                // The bytes belong to something else unless every condition holds: keep
+                // them.
                 let old = self.load_at(instrs, at, width, false, val_ty, align);
-                let mut all = None;
-                for (tag_val, tag_ty, discr) in conds {
-                    let eq = self.emit_binary_const(instrs, BinOpV2::Eq, tag_ty, tag_val, discr);
-                    all = Some(match all {
-                        None => eq,
-                        Some(acc) => self.emit_binary(instrs, BinOpV2::And, IntTy::U32, acc, eq),
-                    });
-                }
-                let bit = self.emit_cast(instrs, all.unwrap(), IntTy::U32, val_ty, false);
+                let bit = self.emit_cast(instrs, all, IntTy::U32, val_ty, false);
                 let zero = self.emit_const(instrs, val_ty, 0);
                 let mask = self.emit_binary(instrs, BinOpV2::Sub, val_ty, zero, bit);
                 let diff = self.emit_binary(instrs, BinOpV2::Xor, val_ty, old, val);
@@ -1125,7 +1245,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
     }
 
     /// The bytes of constant `c`, which holds no pointer.
-    fn const_bytes(&self, c: &mir::ConstOperand<'tcx>) -> Result<Vec<u8>, String> {
+    fn const_bytes(&mut self, c: &mir::ConstOperand<'tcx>) -> Result<Vec<u8>, String> {
         let unreadable = || format!("could not evaluate MIR constant `{c:?}`");
         let konst = self.mono(c.const_);
         let size = layout_of(self.tcx, konst.ty())?.size;
@@ -1142,15 +1262,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 Ok(int.to_bits(size).to_le_bytes()[..size.bytes() as usize].to_vec())
             }
             ConstValue::Indirect { alloc_id, offset } => {
-                let alloc = self.tcx.global_alloc(alloc_id).unwrap_memory().inner();
-                let start = offset.bytes() as usize;
-                let range = start..start + size.bytes() as usize;
-                if !alloc.provenance().ptrs().is_empty() {
-                    return Err(format!("constant `{c:?}` holds a pointer"));
-                }
-                Ok(alloc
-                    .inspect_with_uninit_and_ptr_outside_interpreter(range)
-                    .to_vec())
+                self.static_bytes(alloc_id, offset.bytes(), size.bytes())
             }
             _ => Err(unreadable()),
         }
@@ -1182,10 +1294,25 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 }
             },
             Operand::Constant(c) => {
-                let bytes = self.const_bytes(c)?;
                 let chunk = align.min(4) as usize;
                 let width = mem_width(chunk as u64)?;
-                if bytes.len() as u64 != size || size / chunk as u64 > MAX_INLINE_CHUNKS {
+                if size / chunk as u64 > MAX_INLINE_CHUNKS {
+                    // Too long to store piece by piece: a copy out of the static data.
+                    let val = self.mono(c.const_).eval(
+                        self.tcx,
+                        ty::TypingEnv::fully_monomorphized(),
+                        c.span,
+                    );
+                    let Ok(ConstValue::Indirect { alloc_id, offset }) = val else {
+                        return Err(format!("a constant of {size} bytes"));
+                    };
+                    let base = self.static_address(alloc_id)?;
+                    let base = self.emit_const(instrs, IntTy::U32, u64::from(base));
+                    let src = MemAddr { base, offset: 0 }.at(offset.bytes());
+                    return self.copy_mem(instrs, addr, src, size, align);
+                }
+                let bytes = self.const_bytes(c)?;
+                if bytes.len() as u64 != size {
                     return Err(format!("a constant of {size} bytes"));
                 }
                 for (i, piece) in bytes.chunks(chunk).enumerate() {
