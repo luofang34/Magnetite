@@ -24,10 +24,11 @@ use std::sync::Mutex;
 use magnetite_cli::cert_aarch64_v2::DEFAULT_AARCH64_BOOT_IMAGE_CONFIG;
 use magnetite_cli::examples_v2::{fib_rec, gcd_plus_one, u64_mem_mix};
 use magnetite_ir_v2::{
-    encode_module_v2, eval_v2_module, mask_val, BinOpV2, BlockV2, CastOp, EvalErrorV2,
+    encode_module_v2, eval_v2_module, mask_val, validate_v2_module, BinOpV2, BlockV2, CastOp, EvalErrorV2,
     EvalOutcomeV2, FunctionV2, InstrV2, IntTy, MemWidth, ModuleV2, TermV2,
     MINI_IR_V2_FEATURE_TRAP, MINI_IR_V2_VERSION,
 };
+use magnetite_runtime_tests::random_ir::{random_module, Limits, Rng};
 use magnetite_v2_opt::compile_v2_aarch64_verified;
 use magnetite_v2_validator::{
     build_aarch64_v2_boot_image, decode_a64_bytes, AArch64BootImageConfig, OptBlockRule,
@@ -1655,6 +1656,30 @@ fn all_18_binops_x_8_widths_and_all_casts_and_mem_widths() {
 // ============================================================================
 // 4. TermV2::Trap (`b .`) with Pre-Trap Store Persistence (.text + .boot.bin + .mni2)
 // ============================================================================
+
+/// The generator is untrusted, so its failure mode is a rejected compile, not a wrong one:
+/// every random module must compile, pass both gates, and run like the reference.
+#[test]
+#[forbid(unsafe_code)]
+fn random_programs_validate_and_match_reference() {
+    for seed in 0..600u64 {
+        let mut rng = Rng::new(seed);
+        let mem = seed % 2 == 0;
+        let lim = Limits {
+            mem,
+            max_params: if mem { 7 } else { 8 },
+            max_forwarded: [4, 12, 40][(seed % 3) as usize],
+        };
+        let (m, param_tys) = random_module(&mut rng, lim);
+        assert!(validate_v2_module(&m), "seed {seed}: invalid random module");
+        let init_mem: Vec<u8> = (0..m.mem_size).map(|_| rng.next() as u8).collect();
+        for _ in 0..2 {
+            let args: Vec<u64> =
+                param_tys.iter().map(|&t| mask_val(t, rng.interesting())).collect();
+            assert_aarch64_matches_ref(&format!("random seed {seed}"), &m, &args, &init_mem);
+        }
+    }
+}
 
 #[forbid(unsafe_code)]
 fn trap_with_store_module() -> ModuleV2 {

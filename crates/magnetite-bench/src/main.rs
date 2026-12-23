@@ -32,29 +32,28 @@ fn emit_listings(dir: &Path, work: &Path) -> Result<(), String> {
                     Target::AArch64 => ("elf64-littleaarch64", "aarch64"),
                     Target::Rv32i => ("elf32-littleriscv", "riscv32"),
                 };
+                // Wrap the raw code in an ELF, then label each function at its offset.
+                let raw_elf = kdir.join(format!("{stem}.raw.elf"));
                 let elf = kdir.join(format!("{stem}.elf"));
-                let mut objcopy = Command::new(llvm_tool("llvm-objcopy"));
-                objcopy
-                    .args(["-I", "binary", "-O", bfd])
+                let mut wrap = Command::new(llvm_tool("llvm-objcopy"));
+                wrap.args(["-I", "binary", "-O", bfd])
                     .arg("--rename-section=.data=.text,code")
-                    .arg(format!(
-                        "--change-section-address=.text=0x{:x}",
-                        built.image.text_addr
-                    ));
+                    .arg(&bin)
+                    .arg(&raw_elf);
+                let mut label = Command::new(llvm_tool("llvm-objcopy"));
                 for (fi, f) in m.functions.iter().enumerate() {
-                    objcopy.arg(format!(
+                    label.arg(format!(
                         "--add-symbol={}=.text:0x{:x},function",
                         String::from_utf8_lossy(&f.name),
                         built.image.entries[fi] - built.image.text_addr
                     ));
                 }
-                let out = objcopy
-                    .arg(&bin)
-                    .arg(&elf)
-                    .output()
-                    .map_err(|e| e.to_string())?;
-                if !out.status.success() {
-                    return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+                label.arg(&raw_elf).arg(&elf);
+                for mut cmd in [wrap, label] {
+                    let out = cmd.output().map_err(|e| e.to_string())?;
+                    if !out.status.success() {
+                        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+                    }
                 }
                 let out = Command::new(llvm_tool("llvm-objdump"))
                     .args(["-d", "--no-show-raw-insn", "--no-print-imm-hex"])

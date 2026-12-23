@@ -13,7 +13,9 @@ echo "==> Step 1/3: Running Rust workspace tests..."
 (
   cd "$ROOT_DIR"
   cargo test --workspace
-  cargo test --release --manifest-path crates/magnetite-bench/Cargo.toml
+  # Run from inside the crate so its own `rust-toolchain.toml` applies.
+  cd crates/magnetite-bench
+  cargo test --release
 )
 
 echo ""

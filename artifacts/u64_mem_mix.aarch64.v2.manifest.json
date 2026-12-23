@@ -11,16 +11,16 @@
   "verification_mode": "two-gate-translation-validation (Gate 1 validate_ir_opt + Gate 2 validate_aarch64_v2)",
   "input_ir_sha256": "aa5092c87139f8f26470a133364955ce7dc60c1ab673f4fbd762fa8f6a8ceccf",
   "opt_ir_sha256": "aa5092c87139f8f26470a133364955ce7dc60c1ab673f4fbd762fa8f6a8ceccf",
-  "code_sha256": "3be202c64634cb787a1724b65e0de1f3cc4fc779200f0b11aeec881100bc44ed",
-  "code_byte_len": 124,
-  "instr_count": 31,
+  "code_sha256": "73706e93f8a75811d0515b3511926f4dd7543ecdcbac14cceef1041e850e584e",
+  "code_byte_len": 84,
+  "instr_count": 21,
   "orig_ir_instrs": 10,
   "opt_ir_instrs": 10,
   "stack_bound": "static",
-  "static_peak_stack_bytes": 48,
-  "max_frame_bytes": 48,
+  "static_peak_stack_bytes": 32,
+  "max_frame_bytes": 32,
   "functions": [
-    { "index": 0, "name": "u64_mem_mix", "entry_pc_offset": 0, "frame_bytes": 48, "spill_slots": 0, "saved_regs": [19, 20, 28] }
+    { "index": 0, "name": "u64_mem_mix", "entry_pc_offset": 0, "frame_bytes": 32, "spill_slots": 0, "saved_regs": [28] }
   ],
   "post_processing": "none (direct verified AArch64 A64 machine-code bytes)"
 }

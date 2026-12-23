@@ -1,3 +1,4 @@
+mod aarch64_codegen;
 pub mod aarch64_regalloc;
 pub mod ir_passes;
 pub mod rv32i_regalloc;
