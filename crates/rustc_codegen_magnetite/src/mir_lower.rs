@@ -8,9 +8,13 @@
 //!   in a tag value of its own. A function's aggregate parameters become one `MiniIR v2`
 //!   parameter per scalar, and an aggregate result of at most 64 bits is packed into the one
 //!   value a `MiniIR v2` function returns (`RetAbi`).
-//! - Raw pointers `*const T` / `*mut T` lowered to `IntTy::U32` byte offsets in `MiniIR v2`
-//!   linear memory, with dereference loads/stores of scalar `T` (`*ptr`, `*ptr = v`,
-//!   `ptr::read`, `ptr::write`, `ptr.wrapping_add`/`offset`).
+//! - References and raw pointers, as `IntTy::U32` byte offsets in `MiniIR v2` linear memory
+//!   (followed by the length for a slice or `str`). What they point to is loaded and stored
+//!   at rustc's layout of its type (`*ptr`, `*ptr = v`, fields, `ptr::read`, `ptr::write`,
+//!   `ptr.wrapping_add`/`offset`, `mem::swap`).
+//! - Arrays and slices with constant and checked dynamic indexing, and every local whose
+//!   address is taken: they live in a stack frame at the top of linear memory (`mem`), whose
+//!   overflow traps.
 //! - Wrapping & standard integer ops: `+`, `-`, `&`, `|`, `^`, `<<`, `>>`, `!`, unary `-`,
 //!   comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`, `cmp`), and `as` casts between scalars.
 //! - Multiplication (`wrapping_mul`, `unchecked_mul`, `*`) and division/remainder (`/`, `%`)
@@ -30,9 +34,9 @@
 //! - Calls and recursion (up to RV32I register-argument capacity): every non-generic `fn` of
 //!   the crate, plus each monomorphic instance reachable from them whose MIR is available
 //!   (generic functions, trait methods, `#[inline]` functions of `core`).
-//! - Any unsupported construct (floats, references, arrays and slices, statics, indirect calls,
-//!   heap allocation, unwinding, FFI calls, etc.) fails compilation cleanly with a
-//!   descriptive diagnostic rather than silently miscompiling.
+//! - Any unsupported construct (floats, 128-bit integers, statics and pointer constants,
+//!   indirect calls, heap allocation, unwinding, FFI calls, etc.) fails compilation cleanly
+//!   with a descriptive diagnostic rather than silently miscompiling.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -53,11 +57,18 @@ use rustc_middle::ty::{
     self, Instance, InstanceKind, IntTy as RustIntTy, Ty, TyCtxt, TyKind, TypeFoldable,
     UintTy as RustUintTy,
 };
+use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_target::spec::Arch;
+
+mod mem;
+use mem::{FramePlan, MemAddr};
 
 /// Default linear memory size (bytes) when a crate uses pointer loads/stores and
 /// `MAGNETITE_MEM_SIZE` is not explicitly overridden.
 const DEFAULT_LINEAR_MEM_SIZE: u32 = 4096;
+
+/// Default size (bytes) of the stack above that memory when `MAGNETITE_STACK_SIZE` is not set.
+const DEFAULT_STACK_SIZE: u32 = 16384;
 
 #[derive(Clone, Debug)]
 pub struct LoweredCrate {
@@ -71,26 +82,6 @@ pub struct LoweredCrate {
 struct ScalarInfo {
     ir_ty: IntTy,
     is_bool: bool,
-    ptr_elem: Option<PtrElemInfo>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PtrElemInfo {
-    width: MemWidth,
-    signed: bool,
-    ir_ty: IntTy,
-    is_bool: bool,
-}
-
-impl PtrElemInfo {
-    /// The pointee as a value.
-    fn scalar(self) -> ScalarInfo {
-        ScalarInfo {
-            ir_ty: self.ir_ty,
-            is_bool: self.is_bool,
-            ptr_elem: None,
-        }
-    }
 }
 
 fn lower_scalar_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<ScalarInfo, String> {
@@ -117,17 +108,12 @@ fn lower_scalar_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<ScalarInfo, 
             };
             Ok(int_scalar_info(ir_ty))
         }
-        TyKind::RawPtr(elem_ty, _) => {
+        // The address of the pointee in linear memory.
+        TyKind::RawPtr(elem_ty, _) | TyKind::Ref(_, elem_ty, _) => {
             if !elem_ty.is_sized(tcx, ty::TypingEnv::fully_monomorphized()) {
                 return Err(format!("{} (wide pointer)", unsupported_ty(ty)));
             }
-            // A pointer to anything but a scalar is an opaque address: it can be passed
-            // around and cast, not dereferenced or offset.
-            Ok(ScalarInfo {
-                ir_ty: IntTy::U32,
-                is_bool: false,
-                ptr_elem: lower_ptr_elem_ty(*elem_ty).ok(),
-            })
+            Ok(int_scalar_info(IntTy::U32))
         }
         // A pattern type restricts the values of its base type, not its representation.
         TyKind::Pat(base, _) => lower_scalar_ty(tcx, *base),
@@ -139,68 +125,6 @@ fn unsupported_ty<'tcx>(ty: Ty<'tcx>) -> String {
     rustc_middle::ty::print::with_no_trimmed_paths!(format!(
         "unsupported MIR type for MiniIR v2: {ty}"
     ))
-}
-
-fn lower_ptr_elem_ty<'tcx>(ty: Ty<'tcx>) -> Result<PtrElemInfo, String> {
-    match ty.kind() {
-        TyKind::Bool => Ok(PtrElemInfo {
-            width: MemWidth::Byte,
-            signed: false,
-            ir_ty: IntTy::U32,
-            is_bool: true,
-        }),
-        TyKind::Uint(RustUintTy::U8) => Ok(PtrElemInfo {
-            width: MemWidth::Byte,
-            signed: false,
-            ir_ty: IntTy::U8,
-            is_bool: false,
-        }),
-        TyKind::Int(RustIntTy::I8) => Ok(PtrElemInfo {
-            width: MemWidth::Byte,
-            signed: true,
-            ir_ty: IntTy::I8,
-            is_bool: false,
-        }),
-        TyKind::Uint(RustUintTy::U16) => Ok(PtrElemInfo {
-            width: MemWidth::Half,
-            signed: false,
-            ir_ty: IntTy::U16,
-            is_bool: false,
-        }),
-        TyKind::Int(RustIntTy::I16) => Ok(PtrElemInfo {
-            width: MemWidth::Half,
-            signed: true,
-            ir_ty: IntTy::I16,
-            is_bool: false,
-        }),
-        TyKind::Uint(RustUintTy::U32 | RustUintTy::Usize) => Ok(PtrElemInfo {
-            width: MemWidth::Word,
-            signed: false,
-            ir_ty: IntTy::U32,
-            is_bool: false,
-        }),
-        TyKind::Int(RustIntTy::I32 | RustIntTy::Isize) => Ok(PtrElemInfo {
-            width: MemWidth::Word,
-            signed: true,
-            ir_ty: IntTy::I32,
-            is_bool: false,
-        }),
-        TyKind::Uint(RustUintTy::U64) => Ok(PtrElemInfo {
-            width: MemWidth::DWord,
-            signed: false,
-            ir_ty: IntTy::U64,
-            is_bool: false,
-        }),
-        TyKind::Int(RustIntTy::I64) => Ok(PtrElemInfo {
-            width: MemWidth::DWord,
-            signed: true,
-            ir_ty: IntTy::I64,
-            is_bool: false,
-        }),
-        other => Err(format!(
-            "unsupported raw pointer element type for linear memory: {other:?}"
-        )),
-    }
 }
 
 /// How a by-value MIR type is spread over SSA values: one leaf per scalar it contains.
@@ -325,6 +249,13 @@ fn lower_shape<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<Shape, String> {
             }
             Ok(Shape::Enum { tag, variants })
         }
+        // A pointer to a slice or a `str`: the address of its first element, then its length.
+        TyKind::RawPtr(elem_ty, _) | TyKind::Ref(_, elem_ty, _)
+            if matches!(elem_ty.kind(), TyKind::Slice(_) | TyKind::Str) =>
+        {
+            let word = Shape::Scalar(int_scalar_info(IntTy::U32));
+            Ok(Shape::Struct(vec![word.clone(), word]))
+        }
         _ => lower_scalar_ty(tcx, ty).map(Shape::Scalar),
     }
 }
@@ -347,7 +278,6 @@ fn bool_scalar_info() -> ScalarInfo {
     ScalarInfo {
         ir_ty: IntTy::U32,
         is_bool: true,
-        ptr_elem: None,
     }
 }
 
@@ -355,32 +285,30 @@ fn int_scalar_info(ir_ty: IntTy) -> ScalarInfo {
     ScalarInfo {
         ir_ty,
         is_bool: false,
-        ptr_elem: None,
     }
 }
 
 /// Where a MIR place lives.
-enum PlaceRef {
+enum PlaceRef<'tcx> {
     /// The leaves of (part of) a local, starting at `first`.
     Leaves { first: LocalSlot, shape: Shape },
-    /// The pointee of a raw-pointer local, in linear memory.
-    Deref(Local),
+    /// A `ty` in linear memory; `len` is the length when it is a slice.
+    Mem {
+        addr: MemAddr,
+        ty: Ty<'tcx>,
+        len: Option<u32>,
+    },
 }
 
-fn resolve_place<'tcx>(
+/// The leaves `place` selects out of a local that is held in SSA values.
+fn resolve_leaves<'tcx>(
     place: &Place<'tcx>,
     shapes: &HashMap<Local, Shape>,
-) -> Result<PlaceRef, String> {
+) -> Result<(LocalSlot, Shape), String> {
     let unsupported = || format!("unsupported MIR place projection: {place:?}");
     let mut shape = shapes
         .get(&place.local)
         .ok_or_else(|| format!("local {:?} has an unsupported type", place.local))?;
-    if place.projection.len() == 1 && matches!(place.projection[0], ProjectionElem::Deref) {
-        return match shape {
-            Shape::Scalar(_) => Ok(PlaceRef::Deref(place.local)),
-            _ => Err(unsupported()),
-        };
-    }
     let mut leaf = 0u32;
     // The fields selected by a `Downcast`, until the `Field` that must follow it.
     let mut variant: Option<&[Shape]> = None;
@@ -417,13 +345,11 @@ fn resolve_place<'tcx>(
     if variant.is_some() {
         return Err(unsupported());
     }
-    Ok(PlaceRef::Leaves {
-        first: LocalSlot {
-            local: place.local,
-            leaf,
-        },
-        shape: shape.clone(),
-    })
+    let first = LocalSlot {
+        local: place.local,
+        leaf,
+    };
+    Ok((first, shape.clone()))
 }
 
 fn is_overflow_binop(op: BinOp) -> bool {
@@ -434,6 +360,7 @@ fn is_overflow_binop(op: BinOp) -> bool {
 }
 
 /// How a function's result travels in the single value a `MiniIR v2` function returns.
+#[derive(Clone)]
 enum RetAbi {
     /// Nothing to return: a constant zero.
     Unit,
@@ -545,37 +472,106 @@ pub fn lower_crate_to_miniir_v2<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate,
     }
     // Deterministic ordering by function name so generated modules and manifests are reproducible.
     fns.sort_by(|a, b| a.0.cmp(&b.0));
+    let own_fns = fns.len();
 
     let mut funcs: HashMap<Instance<'tcx>, u32> = HashMap::new();
     for (idx, (_, _, instance)) in fns.iter().enumerate() {
         funcs.insert(*instance, idx as u32);
     }
     // Every instance called from a function already in the module joins it, in discovery order.
-    let mut next = 0;
-    while next < fns.len() {
-        let instance = fns[next].2;
-        next += 1;
-        let body = tcx.instance_mir(instance.def);
-        let (reachable, doomed) = plan_blocks(tcx, instance, body);
-        for bb in reachable {
-            let TerminatorKind::Call { func, target, .. } = &body.basic_blocks[bb].terminator().kind
-            else {
-                continue;
-            };
-            if doomed.contains(&bb) {
-                continue;
-            }
-            let func_ty = mono_in(tcx, instance, func.ty(body, tcx));
-            if let Ok(Callee::Function(callee)) = classify_callee(tcx, func_ty, target.is_none()) {
-                if !funcs.contains_key(&callee) {
-                    if fns.len() >= MAX_FUNCTIONS {
-                        return Err(format!("more than {MAX_FUNCTIONS} function instances"));
-                    }
-                    funcs.insert(callee, fns.len() as u32);
-                    let shown = rustc_middle::ty::print::with_no_trimmed_paths!(callee.to_string());
-                    fns.push((tcx.symbol_name(callee).name.to_string(), shown, callee));
+    let mut plans: Vec<FramePlan<'tcx>> = Vec::new();
+    while plans.len() < fns.len() {
+        let instance = fns[plans.len()].2;
+        let plan = FramePlan::new(tcx, instance, tcx.instance_mir(instance.def));
+        for &callee in &plan.callees {
+            if !funcs.contains_key(&callee) {
+                if fns.len() >= MAX_FUNCTIONS {
+                    return Err(format!("more than {MAX_FUNCTIONS} function instances"));
                 }
+                funcs.insert(callee, fns.len() as u32);
+                let shown = rustc_middle::ty::print::with_no_trimmed_paths!(callee.to_string());
+                fns.push((tcx.symbol_name(callee).name.to_string(), shown, callee));
             }
+        }
+        plans.push(plan);
+    }
+
+    // A function takes the stack pointer when it has a frame or calls a function that does.
+    let mut takes_sp: Vec<bool> = plans.iter().map(|p| p.frame_size > 0).collect();
+    loop {
+        let mut changed = false;
+        for (idx, plan) in plans.iter().enumerate() {
+            if !takes_sp[idx] && plan.callees.iter().any(|c| takes_sp[funcs[c] as usize]) {
+                takes_sp[idx] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // The crate's own functions keep their signatures and indices: one that takes the stack
+    // pointer is lowered under another name, and a wrapper passing the top of the stack
+    // takes its place.
+    let mut plan_of: Vec<usize> = (0..fns.len()).collect();
+    let mut wrapped: Vec<Option<u32>> = vec![None; fns.len()];
+    for idx in 0..own_fns {
+        if takes_sp[idx] {
+            let (name, shown, instance) = fns[idx].clone();
+            let inner = fns.len() as u32;
+            fns.push((format!("{name}.stack"), shown, instance));
+            funcs.insert(instance, inner);
+            takes_sp.push(true);
+            plan_of.push(idx);
+            wrapped[idx] = Some(inner);
+        }
+    }
+
+    let parse_size = |var: &str| -> Result<Option<u32>, String> {
+        match std::env::var(var) {
+            Ok(v) => v
+                .parse::<u32>()
+                .map(Some)
+                .map_err(|e| format!("invalid {var} `{v}`: {e}")),
+            Err(_) => Ok(None),
+        }
+    };
+    let caller_mem = parse_size("MAGNETITE_MEM_SIZE")?;
+    // The stack sits above the memory the caller of the module addresses.
+    let stack_base = caller_mem
+        .unwrap_or(DEFAULT_LINEAR_MEM_SIZE)
+        .next_multiple_of(8);
+    let stack_size = parse_size("MAGNETITE_STACK_SIZE")?.unwrap_or(DEFAULT_STACK_SIZE);
+    let stack_top = stack_base
+        .checked_add(stack_size.next_multiple_of(8))
+        .ok_or("linear memory and stack exceed 4 GiB")?;
+    let uses_stack = takes_sp.iter().any(|&t| t);
+    let module_ctx = ModuleCtx {
+        funcs,
+        takes_sp,
+        stack_base,
+    };
+
+    // Helper indices start after every lowered function, so `funcs` and `entry_func: 0`
+    // stay unchanged.
+    let mut helpers = ArithHelpers::new(fns.len() as u32);
+    let mut lowered: Vec<Option<LoweredFn>> = Vec::with_capacity(fns.len());
+    for (idx, (name, shown, instance)) in fns.iter().enumerate() {
+        if wrapped.get(idx).is_some_and(Option::is_some) {
+            lowered.push(None);
+            continue;
+        }
+        let plan = &plans[plan_of[idx]];
+        let takes_sp = module_ctx.takes_sp[idx];
+        let lowered_fn =
+            lower_function_mir(tcx, name, *instance, &module_ctx, plan, takes_sp, &mut helpers)
+                .map_err(|e| format!("in function `{shown}`: {e}"))?;
+        lowered.push(Some(lowered_fn));
+    }
+    for idx in 0..own_fns {
+        if let Some(inner) = wrapped[idx] {
+            let inner_fn = lowered[inner as usize].as_ref().expect("lowered above");
+            lowered[idx] = Some(stack_wrapper(&fns[idx].0, inner, inner_fn, stack_top));
         }
     }
 
@@ -585,13 +581,8 @@ pub fn lower_crate_to_miniir_v2<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate,
     let mut func_ret_types = Vec::with_capacity(fns.len());
     let mut uses_linear_mem = false;
     let mut uses_trap = false;
-    // Helper indices start after every lowered function, so `funcs` and `entry_func: 0`
-    // stay unchanged.
-    let mut helpers = ArithHelpers::new(fns.len() as u32);
-
-    for (name, shown, instance) in &fns {
-        let lowered_fn = lower_function_mir(tcx, name, *instance, &funcs, &mut helpers)
-            .map_err(|e| format!("in function `{shown}`: {e}"))?;
+    for (lowered_fn, (name, _, _)) in lowered.into_iter().zip(&fns) {
+        let lowered_fn = lowered_fn.expect("every function lowered");
         uses_linear_mem |= lowered_fn.uses_linear_mem;
         uses_trap |= lowered_fn.uses_trap;
         functions.push(lowered_fn.func);
@@ -606,9 +597,10 @@ pub fn lower_crate_to_miniir_v2<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate,
     func_param_types.extend(helper_params);
     func_ret_types.extend(helper_rets);
 
-    let mem_size = if let Ok(v) = std::env::var("MAGNETITE_MEM_SIZE") {
-        v.parse::<u32>()
-            .map_err(|e| format!("invalid MAGNETITE_MEM_SIZE `{v}`: {e}"))?
+    let mem_size = if uses_stack {
+        stack_top
+    } else if let Some(size) = caller_mem {
+        size
     } else if uses_linear_mem {
         DEFAULT_LINEAR_MEM_SIZE
     } else {
@@ -643,6 +635,46 @@ pub fn lower_crate_to_miniir_v2<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate,
     })
 }
 
+/// The function called `name` from outside the module: it calls function `inner`, which
+/// takes the stack pointer first, with the top of the stack.
+fn stack_wrapper(name: &str, inner: u32, inner_fn: &LoweredFn, stack_top: u32) -> LoweredFn {
+    let param_tys: Vec<IntTy> = inner_fn.param_tys[1..].to_vec();
+    let n = param_tys.len() as u32;
+    let mut value_types = param_tys.clone();
+    value_types.extend([IntTy::U32, inner_fn.ret_ty]);
+    let mut args = vec![n];
+    args.extend(0..n);
+    let block = BlockV2 {
+        params: (0..n).collect(),
+        instrs: vec![
+            InstrV2::Const {
+                dst: n,
+                ty: IntTy::U32,
+                val: u64::from(stack_top),
+            },
+            InstrV2::Call {
+                dst: n + 1,
+                callee: inner,
+                args,
+            },
+        ],
+        term: TermV2::Return { val: n + 1 },
+    };
+    LoweredFn {
+        func: FunctionV2 {
+            name: name.as_bytes().to_vec(),
+            value_types,
+            param_count: n,
+            ret_ty: inner_fn.ret_ty,
+            blocks: vec![block],
+        },
+        param_tys,
+        ret_ty: inner_fn.ret_ty,
+        uses_linear_mem: true,
+        uses_trap: false,
+    }
+}
+
 /// What a MIR `Call` terminator invokes.
 enum Callee<'tcx> {
     /// A function of the module.
@@ -673,6 +705,7 @@ const INLINE_INTRINSICS: &[&str] = &[
     "rotate_right",
     "saturating_add",
     "saturating_sub",
+    "typed_swap_nonoverlapping",
     "unreachable",
 ];
 
@@ -929,87 +962,21 @@ fn plan_blocks<'tcx>(
     (collect_reachable_blocks(body, &doomed), doomed)
 }
 
-fn record_use(slot: LocalSlot, defs: &BTreeSet<LocalSlot>, uses: &mut BTreeSet<LocalSlot>) {
-    if !defs.contains(&slot) {
-        uses.insert(slot);
-    }
-}
-
-/// Record the slots read through `place`.
-fn record_place_uses<'tcx>(
-    place: &Place<'tcx>,
-    shapes: &HashMap<Local, Shape>,
-    defs: &BTreeSet<LocalSlot>,
-    uses: &mut BTreeSet<LocalSlot>,
-) {
-    match resolve_place(place, shapes) {
-        Ok(PlaceRef::Leaves { first, shape }) => {
-            slots_of(first, shape.leaf_count()).for_each(|s| record_use(s, defs, uses));
-        }
-        Ok(PlaceRef::Deref(local)) => record_use(LocalSlot { local, leaf: 0 }, defs, uses),
-        Err(_) => {}
-    }
-}
-
-/// Record the slots written by an assignment to `place`; a store through a pointer reads it.
-fn record_place_defs<'tcx>(
-    place: &Place<'tcx>,
-    shapes: &HashMap<Local, Shape>,
-    defs: &mut BTreeSet<LocalSlot>,
-    uses: &mut BTreeSet<LocalSlot>,
-) {
-    match resolve_place(place, shapes) {
-        Ok(PlaceRef::Leaves { first, shape }) => defs.extend(slots_of(first, shape.leaf_count())),
-        Ok(PlaceRef::Deref(local)) => record_use(LocalSlot { local, leaf: 0 }, defs, uses),
-        Err(_) => {}
-    }
-}
-
-/// Record MIR local reads inside an operand.
-fn record_operand_uses<'tcx>(
-    op: &Operand<'tcx>,
-    shapes: &HashMap<Local, Shape>,
-    defs: &BTreeSet<LocalSlot>,
-    uses: &mut BTreeSet<LocalSlot>,
-) {
-    if let Operand::Copy(place) | Operand::Move(place) = op {
-        record_place_uses(place, shapes, defs, uses);
-    }
-}
-
-/// Record MIR local reads inside an rvalue.
-fn record_rvalue_uses<'tcx>(
-    rv: &Rvalue<'tcx>,
-    shapes: &HashMap<Local, Shape>,
-    defs: &BTreeSet<LocalSlot>,
-    uses: &mut BTreeSet<LocalSlot>,
-) {
-    match rv {
-        Rvalue::Use(op, _) | Rvalue::UnaryOp(_, op) | Rvalue::Cast(_, op, _) => {
-            record_operand_uses(op, shapes, defs, uses);
-        }
-        Rvalue::BinaryOp(_, pair) => {
-            let (lhs, rhs) = pair.as_ref();
-            record_operand_uses(lhs, shapes, defs, uses);
-            record_operand_uses(rhs, shapes, defs, uses);
-        }
-        Rvalue::Aggregate(_, operands) => {
-            for op in operands.iter() {
-                record_operand_uses(op, shapes, defs, uses);
-            }
-        }
-        Rvalue::CopyForDeref(place) | Rvalue::Discriminant(place) | Rvalue::RawPtr(_, place) => {
-            record_place_uses(place, shapes, defs, uses);
-        }
-        _ => {}
-    }
+/// What the functions of a module know about each other.
+struct ModuleCtx<'tcx> {
+    funcs: HashMap<Instance<'tcx>, u32>,
+    /// By function index: whether its first parameter is the stack pointer.
+    takes_sp: Vec<bool>,
+    /// The lowest address of the stack.
+    stack_base: u32,
 }
 
 struct FnLowerCtx<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     body: &'tcx Body<'tcx>,
     instance: Instance<'tcx>,
-    funcs: &'a HashMap<Instance<'tcx>, u32>,
+    module: &'a ModuleCtx<'tcx>,
+    plan: &'a FramePlan<'tcx>,
     helpers: &'a mut ArithHelpers,
     shapes: HashMap<Local, Shape>,
     /// `Shape::leaves` of every local in `shapes`.
@@ -1017,6 +984,23 @@ struct FnLowerCtx<'a, 'tcx> {
     /// Why each remaining local has no shape.
     unsupported: HashMap<Local, String>,
     value_types: Vec<IntTy>,
+    /// By value: the constant it is, when a `Const` instruction defines it.
+    consts: Vec<Option<u64>>,
+    /// Holds the stack pointer the function was called with.
+    sp_slot: LocalSlot,
+    ret_abi: RetAbi,
+    /// During the dry run that finds what a block reads: the slots read so far that the
+    /// block had not assigned.
+    dry: Option<BTreeSet<LocalSlot>>,
+    /// The slots the block being lowered has assigned.
+    defs: BTreeSet<LocalSlot>,
+    bb_to_ir: HashMap<BasicBlock, u32>,
+    /// By `MiniIR v2` block: the slots its parameters carry.
+    block_param_slots: Vec<Vec<LocalSlot>>,
+    /// Blocks with no MIR block of their own, numbered from `extra_base`.
+    extra_blocks: Vec<BlockV2>,
+    extra_base: u32,
+    trap_block_idx: Option<u32>,
     uses_linear_mem: bool,
     uses_trap: bool,
 }
@@ -1029,16 +1013,15 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
     fn alloc_val(&mut self, ty: IntTy) -> u32 {
         let id = self.value_types.len() as u32;
         self.value_types.push(ty);
+        self.consts.push(None);
         id
     }
 
     fn emit_const(&mut self, instrs: &mut Vec<InstrV2>, ty: IntTy, val: u64) -> u32 {
         let dst = self.alloc_val(ty);
-        instrs.push(InstrV2::Const {
-            dst,
-            ty,
-            val: val & ty.mask(),
-        });
+        let val = val & ty.mask();
+        instrs.push(InstrV2::Const { dst, ty, val });
+        self.consts[dst as usize] = Some(val);
         dst
     }
 
@@ -1169,51 +1152,6 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         self.emit_binary(instrs, BinOpV2::Sub, op_ty, flipped, mask)
     }
 
-    fn emit_mem_load(
-        &mut self,
-        instrs: &mut Vec<InstrV2>,
-        addr: u32,
-        elem: PtrElemInfo,
-    ) -> u32 {
-        self.uses_linear_mem = true;
-        if elem.is_bool {
-            let b = self.alloc_val(IntTy::U8);
-            instrs.push(InstrV2::Load {
-                dst: b,
-                width: MemWidth::Byte,
-                signed: false,
-                dst_ty: IntTy::U8,
-                addr,
-            });
-            self.emit_cast(instrs, b, IntTy::U8, IntTy::U32, false)
-        } else {
-            let dst = self.alloc_val(elem.ir_ty);
-            instrs.push(InstrV2::Load {
-                dst,
-                width: elem.width,
-                signed: elem.signed,
-                dst_ty: elem.ir_ty,
-                addr,
-            });
-            dst
-        }
-    }
-
-    fn emit_mem_store(
-        &mut self,
-        instrs: &mut Vec<InstrV2>,
-        addr: u32,
-        val: u32,
-        elem: PtrElemInfo,
-    ) {
-        self.uses_linear_mem = true;
-        instrs.push(InstrV2::Store {
-            width: elem.width,
-            addr,
-            val,
-        });
-    }
-
     fn emit_binary_const(
         &mut self,
         instrs: &mut Vec<InstrV2>,
@@ -1252,23 +1190,17 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         let info = self.slot_info(slot)?;
         let val = match env.get(&slot) {
             Some(&v) => v,
-            None => self.emit_const(instrs, info.ir_ty, 0),
+            None => {
+                if let Some(read) = &mut self.dry {
+                    read.insert(slot);
+                } else if slot == self.sp_slot {
+                    return Err("internal error: no stack pointer in this function".into());
+                }
+                // A local read before it is assigned holds an arbitrary value.
+                self.emit_const(instrs, info.ir_ty, 0)
+            }
         };
         Ok((val, info))
-    }
-
-    fn resolve(&self, place: &Place<'tcx>) -> Result<PlaceRef, String> {
-        if let Some(why) = self.unsupported.get(&place.local) {
-            return Err(format!("local {:?}: {why}", place.local));
-        }
-        resolve_place(place, &self.shapes)
-    }
-
-    /// The scalar that raw-pointer local `local` points to.
-    fn pointee(&self, local: Local) -> Result<PtrElemInfo, String> {
-        self.slot_info(LocalSlot { local, leaf: 0 })?
-            .ptr_elem
-            .ok_or_else(|| format!("deref of local {local:?}, which is not a pointer to a scalar"))
     }
 
     fn eval_place_leaves(
@@ -1277,16 +1209,11 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         env: &HashMap<LocalSlot, u32>,
         instrs: &mut Vec<InstrV2>,
     ) -> Result<Vec<(u32, ScalarInfo)>, String> {
-        match self.resolve(place)? {
+        match self.place(place, env, instrs)? {
             PlaceRef::Leaves { first, shape } => slots_of(first, shape.leaf_count())
                 .map(|slot| self.read_slot(slot, env, instrs))
                 .collect(),
-            PlaceRef::Deref(local) => {
-                let elem = self.pointee(local)?;
-                let (addr, _) = self.read_slot(LocalSlot { local, leaf: 0 }, env, instrs)?;
-                let loaded = self.emit_mem_load(instrs, addr, elem);
-                Ok(vec![(loaded, elem.scalar())])
-            }
+            PlaceRef::Mem { addr, ty, .. } => self.load_ty(instrs, addr, ty),
         }
     }
 
@@ -1367,6 +1294,13 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 let ty = konst.ty();
                 let typing_env = ty::TypingEnv::fully_monomorphized();
                 let shape = lower_shape(self.tcx, ty)?;
+                if matches!(ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
+                    && konst.try_eval_bits(self.tcx, typing_env).is_none()
+                {
+                    return Err(format!(
+                        "pointer constant `{c:?}` needs static data in linear memory"
+                    ));
+                }
                 let mut out = Vec::new();
                 if let Shape::Scalar(info) = shape {
                     let bits = konst
@@ -1409,31 +1343,37 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         env: &mut HashMap<LocalSlot, u32>,
         instrs: &mut Vec<InstrV2>,
     ) -> Result<(), String> {
-        match self.resolve(place)? {
+        match self.place(place, env, instrs)? {
             PlaceRef::Leaves { first, shape } => {
-                let infos = shape.leaves();
-                if vals.len() != infos.len() {
-                    return Err(format!(
-                        "{} scalars assigned to `{place:?}`, which holds {}",
-                        vals.len(),
-                        infos.len()
-                    ));
-                }
-                let slots = slots_of(first, infos.len() as u32);
-                for (slot, ((val, info), dst)) in slots.zip(vals.into_iter().zip(infos)) {
-                    let val = self.coerce(instrs, val, info, dst.ir_ty);
-                    env.insert(slot, val);
-                }
+                self.assign_leaves(place, first, &shape, vals, env, instrs)
             }
-            PlaceRef::Deref(local) => {
-                let elem = self.pointee(local)?;
-                let [(val, info)] = vals[..] else {
-                    return Err(format!("store of a non-scalar through `{place:?}`"));
-                };
-                let (addr, _) = self.read_slot(LocalSlot { local, leaf: 0 }, env, instrs)?;
-                let val = self.coerce(instrs, val, info, elem.ir_ty);
-                self.emit_mem_store(instrs, addr, val, elem);
-            }
+            PlaceRef::Mem { addr, ty, .. } => self.store_ty(instrs, addr, ty, vals),
+        }
+    }
+
+    /// Assign `vals` to the leaves of `shape` starting at `first`, which are `place`.
+    fn assign_leaves(
+        &mut self,
+        place: &Place<'tcx>,
+        first: LocalSlot,
+        shape: &Shape,
+        vals: Vec<(u32, ScalarInfo)>,
+        env: &mut HashMap<LocalSlot, u32>,
+        instrs: &mut Vec<InstrV2>,
+    ) -> Result<(), String> {
+        let infos = shape.leaves();
+        if vals.len() != infos.len() {
+            return Err(format!(
+                "{} scalars assigned to `{place:?}`, which holds {}",
+                vals.len(),
+                infos.len()
+            ));
+        }
+        let slots = slots_of(first, infos.len() as u32);
+        for (slot, ((val, info), dst)) in slots.zip(vals.into_iter().zip(infos)) {
+            let val = self.coerce(instrs, val, info, dst.ir_ty);
+            env.insert(slot, val);
+            self.defs.insert(slot);
         }
         Ok(())
     }
@@ -1595,58 +1535,11 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         let (rhs, rinfo) = self.eval_operand(rhs_op, env, instrs)?;
 
         if matches!(op, BinOp::Offset) {
-            let elem = linfo
-                .ptr_elem
-                .ok_or_else(|| "BinOp::Offset on non-pointer".to_string())?;
-            let rhs_u32 = self.emit_cast(instrs, rhs, rinfo.ir_ty, IntTy::U32, rinfo.ir_ty.is_signed());
-            let scaled = match elem.width.bytes() {
-                1 => rhs_u32,
-                2 => {
-                    let sh = self.emit_const(instrs, IntTy::U32, 1);
-                    let d = self.alloc_val(IntTy::U32);
-                    instrs.push(InstrV2::Binary {
-                        dst: d,
-                        op: BinOpV2::Shl,
-                        op_ty: IntTy::U32,
-                        lhs: rhs_u32,
-                        rhs: sh,
-                    });
-                    d
-                }
-                4 => {
-                    let sh = self.emit_const(instrs, IntTy::U32, 2);
-                    let d = self.alloc_val(IntTy::U32);
-                    instrs.push(InstrV2::Binary {
-                        dst: d,
-                        op: BinOpV2::Shl,
-                        op_ty: IntTy::U32,
-                        lhs: rhs_u32,
-                        rhs: sh,
-                    });
-                    d
-                }
-                8 => {
-                    let sh = self.emit_const(instrs, IntTy::U32, 3);
-                    let d = self.alloc_val(IntTy::U32);
-                    instrs.push(InstrV2::Binary {
-                        dst: d,
-                        op: BinOpV2::Shl,
-                        op_ty: IntTy::U32,
-                        lhs: rhs_u32,
-                        rhs: sh,
-                    });
-                    d
-                }
-                other => return Err(format!("unsupported element byte width {other}")),
-            };
-            let dst = self.alloc_val(IntTy::U32);
-            instrs.push(InstrV2::Binary {
-                dst,
-                op: BinOpV2::Add,
-                op_ty: IntTy::U32,
-                lhs,
-                rhs: scaled,
-            });
+            let size = self.pointee_size(lhs_op)?;
+            let signed = rinfo.ir_ty.is_signed();
+            let count = self.emit_cast(instrs, rhs, rinfo.ir_ty, IntTy::U32, signed);
+            let scaled = self.mul_const(instrs, count, size);
+            let dst = self.emit_binary(instrs, BinOpV2::Add, IntTy::U32, lhs, scaled);
             return Ok((dst, linfo));
         }
 
@@ -1731,11 +1624,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             rhs: rhs_coerced,
         });
         let res_info = if ir_op.is_comparison() {
-            ScalarInfo {
-                ir_ty: IntTy::U32,
-                is_bool: true,
-                ptr_elem: None,
-            }
+            bool_scalar_info()
         } else {
             linfo
         };
@@ -1765,7 +1654,6 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             }
             Rvalue::Cast(
                 CastKind::IntToInt
-                | CastKind::PtrToPtr
                 | CastKind::PointerExposeProvenance
                 | CastKind::PointerWithExposedProvenance
                 | CastKind::Subtype,
@@ -1776,38 +1664,6 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 let dst_info = lower_scalar_ty(self.tcx, self.mono(*dst_ty))?;
                 Ok((self.coerce(instrs, v, src_info, dst_info.ir_ty), dst_info))
             }
-            Rvalue::Cast(CastKind::Transmute, op, dst_ty) => {
-                // Only between scalars and their single-field wrappers, whose layout is the
-                // scalar's; equal sizes then make this a cast.
-                let src_ty = self.mono(op.ty(self.body, self.tcx));
-                let src = lower_shape(self.tcx, src_ty)?.transparent_scalar();
-                let dst = lower_shape(self.tcx, self.mono(*dst_ty))?.transparent_scalar();
-                let (Some(src_info), Some(dst_info)) = (src, dst) else {
-                    return Err(format!("unsupported MIR rvalue `{rv:?}`"));
-                };
-                let (v, _) = self.eval_operand(op, env, instrs)?;
-                Ok((self.coerce(instrs, v, src_info, dst_info.ir_ty), dst_info))
-            }
-            Rvalue::Discriminant(place) => {
-                let PlaceRef::Leaves {
-                    first,
-                    shape: Shape::Enum { tag, .. },
-                } = self.resolve(place)?
-                else {
-                    return Err(format!("discriminant of non-enum place `{place:?}`"));
-                };
-                let (v, _) = self.read_slot(first, env, instrs)?;
-                let enum_ty = self.mono(place.ty(self.body, self.tcx).ty);
-                let info = lower_scalar_ty(self.tcx, enum_ty.discriminant_ty(self.tcx))?;
-                Ok((self.emit_cast(instrs, v, tag, info.ir_ty, tag.is_signed()), info))
-            }
-            // `&raw const *p` is `p`.
-            Rvalue::RawPtr(_, place) => match self.resolve(place)? {
-                PlaceRef::Deref(local) => self.read_slot(LocalSlot { local, leaf: 0 }, env, instrs),
-                PlaceRef::Leaves { .. } => Err(format!(
-                    "unsupported MIR rvalue `{rv:?}`: the address of a local needs a stack in linear memory"
-                )),
-            },
             other => Err(format!("unsupported MIR rvalue `{other:?}`")),
         }
     }
@@ -1854,7 +1710,8 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 }
                 match (&**kind, dst) {
                     (AggregateKind::Tuple | AggregateKind::Closure(..), Shape::Struct(_))
-                    | (AggregateKind::Adt(_, _, _, _, None), Shape::Struct(_)) => Ok(fields),
+                    | (AggregateKind::Adt(_, _, _, _, None), Shape::Struct(_))
+                    | (AggregateKind::RawPtr(..), _) => Ok(fields),
                     (AggregateKind::Adt(_, variant, _, _, None), Shape::Enum { tag, variants }) => {
                         let v = variant.as_usize();
                         let tag_val = self.emit_const(instrs, *tag, variants[v].discr);
@@ -1870,6 +1727,69 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     }
                     _ => Err(format!("unsupported MIR rvalue `{rv:?}`")),
                 }
+            }
+            Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
+                let PlaceRef::Mem { addr, ty, len } = self.place(place, env, instrs)? else {
+                    return Err(format!("internal error: `{place:?}` has no address"));
+                };
+                let word = int_scalar_info(IntTy::U32);
+                let mut out = vec![(self.emit_addr(instrs, addr), word)];
+                if matches!(ty.kind(), TyKind::Slice(_) | TyKind::Str) {
+                    let len = len.ok_or_else(|| format!("no length for `{place:?}`"))?;
+                    out.push((len, word));
+                }
+                Ok(out)
+            }
+            // The length of a slice; nothing for a pointer to a sized value.
+            Rvalue::UnaryOp(UnOp::PtrMetadata, op) => {
+                let ptr = self.eval_operand_leaves(op, env, instrs)?;
+                Ok(ptr.into_iter().skip(1).collect())
+            }
+            Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize, _), op, _) => {
+                let unsupported = || format!("unsupported MIR rvalue `{rv:?}`");
+                let TyKind::Array(_, len) = *self.pointee_ty(op)?.kind() else {
+                    return Err(unsupported());
+                };
+                let len = len.try_to_target_usize(self.tcx).ok_or_else(unsupported)?;
+                let mut out = self.eval_operand_leaves(op, env, instrs)?;
+                out.push((self.emit_const(instrs, IntTy::U32, len), int_scalar_info(IntTy::U32)));
+                Ok(out)
+            }
+            // To a pointer to a sized value, a slice pointer loses its length.
+            Rvalue::Cast(CastKind::PtrToPtr, op, _) => {
+                let mut out = self.eval_operand_leaves(op, env, instrs)?;
+                out.truncate(dst.leaf_count() as usize);
+                Ok(out)
+            }
+            Rvalue::Cast(CastKind::Transmute, op, dst_ty) => {
+                let src_ty = self.mono(op.ty(self.body, self.tcx));
+                let dst_ty = self.mono(*dst_ty);
+                let vals = self.eval_operand_leaves(op, env, instrs)?;
+                match self.transmute(instrs, &vals, src_ty, dst_ty) {
+                    Ok(out) => Ok(out),
+                    Err(why) => {
+                        // A single-field wrapper of a scalar has that scalar's layout.
+                        let src = lower_shape(self.tcx, src_ty)?.transparent_scalar();
+                        let (Some(src), Some(to), [(val, _)]) = (src, dst.transparent_scalar(), &vals[..])
+                        else {
+                            return Err(format!("unsupported MIR rvalue `{rv:?}`: {why}"));
+                        };
+                        Ok(vec![(self.coerce(instrs, *val, src, to.ir_ty), to)])
+                    }
+                }
+            }
+            Rvalue::Discriminant(place) => {
+                let enum_ty = self.mono(place.ty(self.body, self.tcx).ty);
+                let info = lower_scalar_ty(self.tcx, enum_ty.discriminant_ty(self.tcx))?;
+                let (val, tag) = match self.place(place, env, instrs)? {
+                    PlaceRef::Leaves {
+                        first,
+                        shape: Shape::Enum { tag, .. },
+                    } => (self.read_slot(first, env, instrs)?.0, tag),
+                    PlaceRef::Mem { addr, ty, .. } => self.load_tag(instrs, addr, ty)?,
+                    _ => return Err(format!("discriminant of non-enum place `{place:?}`")),
+                };
+                Ok(vec![(self.emit_cast(instrs, val, tag, info.ir_ty, tag.is_signed()), info)])
             }
             _ => Ok(vec![self.eval_rvalue(rv, env, instrs)?]),
         }
@@ -1943,6 +1863,18 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             "abort" | "unreachable" => return Ok(None),
             "assume" => return Ok(Some(Vec::new())),
             "black_box" => return Ok(Some(self.eval_operand_leaves(args[0], env, instrs)?)),
+            "typed_swap_nonoverlapping" => {
+                let ty = self.pointee_ty(args[0])?;
+                let (a, _) = self.eval_operand(args[0], env, instrs)?;
+                let (b, _) = self.eval_operand(args[1], env, instrs)?;
+                let a = MemAddr { base: a, offset: 0 };
+                let b = MemAddr { base: b, offset: 0 };
+                let first = self.load_ty(instrs, a, ty)?;
+                let second = self.load_ty(instrs, b, ty)?;
+                self.store_ty(instrs, a, ty, second)?;
+                self.store_ty(instrs, b, ty, first)?;
+                return Ok(Some(Vec::new()));
+            }
             _ => {}
         }
         let (a, info) = self.eval_operand(args[0], env, instrs)?;
@@ -2100,33 +2032,28 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 Ok(vec![(self.emit_binary(instrs, BinOpV2::Sub, ty, z, first), first_info)])
             }
             RecognizedIntrinsic::PtrRead => {
-                let elem = first_info
-                    .ptr_elem
-                    .ok_or_else(|| "ptr::read on non-pointer".to_string())?;
-                Ok(vec![(self.emit_mem_load(instrs, first, elem), elem.scalar())])
+                let ty = self.pointee_ty(args[0])?;
+                let addr = MemAddr {
+                    base: first,
+                    offset: 0,
+                };
+                self.load_ty(instrs, addr, ty)
             }
             RecognizedIntrinsic::PtrWrite => {
-                let elem = first_info
-                    .ptr_elem
-                    .ok_or_else(|| "ptr::write on non-pointer".to_string())?;
-                let (val, val_info) = self.eval_operand(args[1], env, instrs)?;
-                let val = self.coerce(instrs, val, val_info, elem.ir_ty);
-                self.emit_mem_store(instrs, first, val, elem);
+                let ty = self.pointee_ty(args[0])?;
+                let vals = self.eval_operand_leaves(args[1], env, instrs)?;
+                let addr = MemAddr {
+                    base: first,
+                    offset: 0,
+                };
+                self.store_ty(instrs, addr, ty, vals)?;
                 Ok(Vec::new())
             }
             RecognizedIntrinsic::PtrWrappingSub => {
-                let elem = first_info
-                    .ptr_elem
-                    .ok_or_else(|| "ptr::wrapping_sub on non-pointer".to_string())?;
+                let size = self.pointee_size(args[0])?;
                 let (cnt, cinfo) = self.eval_operand(args[1], env, instrs)?;
                 let cnt = self.emit_cast(instrs, cnt, cinfo.ir_ty, IntTy::U32, false);
-                let scaled = match elem.width.bytes() {
-                    1 => cnt,
-                    bytes => {
-                        let sh = u64::from(bytes.trailing_zeros());
-                        self.emit_binary_const(instrs, BinOpV2::Shl, IntTy::U32, cnt, sh)
-                    }
-                };
+                let scaled = self.mul_const(instrs, cnt, size);
                 let dst = self.emit_binary(instrs, BinOpV2::Sub, IntTy::U32, first, scaled);
                 Ok(vec![(dst, first_info)])
             }
@@ -2135,11 +2062,400 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
     }
 }
 
+impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
+    /// The function's trap block, made on first use.
+    fn trap_block(&mut self) -> u32 {
+        self.uses_trap = true;
+        if self.dry.is_some() {
+            return 0;
+        }
+        if let Some(idx) = self.trap_block_idx {
+            return idx;
+        }
+        let idx = self.extra_base + self.extra_blocks.len() as u32;
+        self.extra_blocks.push(BlockV2 {
+            params: Vec::new(),
+            instrs: Vec::new(),
+            term: TermV2::Trap,
+        });
+        self.trap_block_idx = Some(idx);
+        idx
+    }
+
+    /// The edge to MIR block `target`: its `MiniIR v2` block and the arguments it takes.
+    fn edge(
+        &mut self,
+        target: BasicBlock,
+        env: &HashMap<LocalSlot, u32>,
+        instrs: &mut Vec<InstrV2>,
+    ) -> Result<(u32, Vec<u32>), String> {
+        if self.dry.is_some() {
+            return Ok((0, Vec::new()));
+        }
+        let target_ir = *self
+            .bb_to_ir
+            .get(&target)
+            .ok_or_else(|| format!("edge to non-reachable or cleanup block {target:?}"))?;
+        let slots = self.block_param_slots[target_ir as usize].clone();
+        let mut args = Vec::with_capacity(slots.len());
+        for slot in slots {
+            args.push(self.read_slot(slot, env, instrs)?.0);
+        }
+        Ok((target_ir, args))
+    }
+
+    /// Lower MIR block `bb`, entered with the slots of `env`. The dry run takes no edge: it
+    /// only records what the block reads and assigns.
+    fn lower_block(
+        &mut self,
+        bb: BasicBlock,
+        mut env: HashMap<LocalSlot, u32>,
+    ) -> Result<(Vec<InstrV2>, TermV2), String> {
+        let (tcx, body) = (self.tcx, self.body);
+        let bb_data = &body.basic_blocks[bb];
+        let mut instrs: Vec<InstrV2> = Vec::new();
+
+        for (i, stmt) in bb_data.statements.iter().enumerate() {
+            if self.plan.dead.contains(&(bb, i)) {
+                continue;
+            }
+            match &stmt.kind {
+                StatementKind::Assign(assign) => {
+                    let (place, rv) = assign.as_ref();
+                    match self.place(place, &env, &mut instrs)? {
+                        // A zero-sized value has nothing to compute.
+                        PlaceRef::Leaves { shape, .. } if shape.leaf_count() == 0 => {}
+                        PlaceRef::Leaves { first, shape } => {
+                            let vals = self.eval_rvalue_leaves(rv, &shape, &env, &mut instrs)?;
+                            self.assign_leaves(place, first, &shape, vals, &mut env, &mut instrs)?;
+                        }
+                        PlaceRef::Mem { addr, ty, .. } => {
+                            self.assign_mem(addr, ty, rv, &env, &mut instrs)?;
+                        }
+                    }
+                }
+                StatementKind::SetDiscriminant {
+                    place,
+                    variant_index,
+                } => {
+                    let enum_ty = self.mono(place.ty(body, tcx).ty);
+                    let Shape::Enum { tag, variants } = lower_shape(tcx, enum_ty)? else {
+                        return Err(format!("unsupported MIR statement `{:?}`", stmt.kind));
+                    };
+                    let discr = variants[variant_index.as_usize()].discr;
+                    match self.place(place, &env, &mut instrs)? {
+                        PlaceRef::Leaves { first, .. } => {
+                            let tag_val = self.emit_const(&mut instrs, tag, discr);
+                            env.insert(first, tag_val);
+                            self.defs.insert(first);
+                        }
+                        PlaceRef::Mem { addr, ty, .. } => {
+                            self.store_tag(&mut instrs, addr, ty, discr)?;
+                        }
+                    }
+                }
+                // An optimization hint with no effect.
+                StatementKind::Intrinsic(hint)
+                    if matches!(**hint, NonDivergingIntrinsic::Assume(_)) => {}
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop
+                | StatementKind::FakeRead(_)
+                | StatementKind::PlaceMention(_)
+                | StatementKind::Coverage(_)
+                | StatementKind::ConstEvalCounter
+                | StatementKind::AscribeUserType(..) => {}
+                other => {
+                    return Err(format!("unsupported MIR statement `{other:?}`"));
+                }
+            }
+        }
+
+        let term = bb_data.terminator();
+        let ir_term = match &term.kind {
+            TerminatorKind::Return => {
+                let vals: Vec<u32> = self
+                    .local_leaves(RETURN_PLACE, &env, &mut instrs)?
+                    .into_iter()
+                    .map(|(val, _)| val)
+                    .collect();
+                let abi = self.ret_abi.clone();
+                TermV2::Return {
+                    val: self.pack_ret(&abi, &vals, &mut instrs),
+                }
+            }
+            // Reaching it is undefined behavior, which a trap refines.
+            TerminatorKind::Unreachable => {
+                self.uses_trap = true;
+                TermV2::Trap
+            }
+            TerminatorKind::Goto { target, .. } => {
+                let (tgt_ir, args) = self.edge(*target, &env, &mut instrs)?;
+                TermV2::Jump {
+                    target: tgt_ir,
+                    args,
+                }
+            }
+            TerminatorKind::Assert {
+                cond,
+                expected,
+                msg: _,
+                target,
+                unwind: _,
+            } => {
+                let (cond_val, _) = self.eval_operand(cond, &env, &mut instrs)?;
+                let (tgt_ir, tgt_args) = self.edge(*target, &env, &mut instrs)?;
+                let trap_ir = self.trap_block();
+                if *expected {
+                    TermV2::BrIf {
+                        cond: cond_val,
+                        then_target: tgt_ir,
+                        then_args: tgt_args,
+                        else_target: trap_ir,
+                        else_args: Vec::new(),
+                    }
+                } else {
+                    TermV2::BrIf {
+                        cond: cond_val,
+                        then_target: trap_ir,
+                        then_args: Vec::new(),
+                        else_target: tgt_ir,
+                        else_args: tgt_args,
+                    }
+                }
+            }
+            TerminatorKind::Drop { place, target, .. } => {
+                let place_ty = self.mono(place.ty(body, tcx).ty);
+                let typing_env = ty::TypingEnv::fully_monomorphized();
+                if place_ty.needs_drop(tcx, typing_env) {
+                    return Err(format!(
+                        "unsupported MIR Drop terminator for type `{place_ty:?}` with non-trivial drop glue"
+                    ));
+                }
+                let (tgt_ir, args) = self.edge(*target, &env, &mut instrs)?;
+                TermV2::Jump {
+                    target: tgt_ir,
+                    args,
+                }
+            }
+            TerminatorKind::SwitchInt { discr, targets } => {
+                let (discr_val, discr_info) = self.eval_operand(discr, &env, &mut instrs)?;
+                let arms: Vec<(u128, BasicBlock)> = targets.iter().collect();
+                let otherwise_bb = targets.otherwise();
+
+                if arms.len() == 1 && arms[0].0 == 0 {
+                    // Fast path for `if cond` (`SwitchInt(cond) [0: else_bb, otherwise: then_bb]`)
+                    let (else_ir, else_args) =
+                        self.edge(arms[0].1, &env, &mut instrs)?;
+                    let (then_ir, then_args) =
+                        self.edge(otherwise_bb, &env, &mut instrs)?;
+                    TermV2::BrIf {
+                        cond: discr_val,
+                        then_target: then_ir,
+                        then_args,
+                        else_target: else_ir,
+                        else_args,
+                    }
+                } else if arms.len() == 1 {
+                    let c = self.emit_const(&mut instrs, discr_info.ir_ty, arms[0].0 as u64);
+                    let eq = self.alloc_val(IntTy::U32);
+                    instrs.push(InstrV2::Binary {
+                        dst: eq,
+                        op: BinOpV2::Eq,
+                        op_ty: discr_info.ir_ty,
+                        lhs: discr_val,
+                        rhs: c,
+                    });
+                    let (then_ir, then_args) =
+                        self.edge(arms[0].1, &env, &mut instrs)?;
+                    let (else_ir, else_args) =
+                        self.edge(otherwise_bb, &env, &mut instrs)?;
+                    TermV2::BrIf {
+                        cond: eq,
+                        then_target: then_ir,
+                        then_args,
+                        else_target: else_ir,
+                        else_args,
+                    }
+                } else {
+                    if self.dry.is_some() {
+                        return Ok((instrs, TermV2::Trap));
+                    }
+                    // Multi-arm `SwitchInt`: chain synthetic dispatch blocks carrying all live locals + discr.
+                    let mut live_union: BTreeSet<LocalSlot> = BTreeSet::new();
+                    for &(_, tgt) in &arms {
+                        if let Some(&ir_t) = self.bb_to_ir.get(&tgt) {
+                            live_union.extend(self.block_param_slots[ir_t as usize].iter().copied());
+                        }
+                    }
+                    if let Some(&ir_o) = self.bb_to_ir.get(&otherwise_bb) {
+                        live_union.extend(self.block_param_slots[ir_o as usize].iter().copied());
+                    }
+                    let carried_slots: Vec<LocalSlot> = live_union.into_iter().collect();
+
+                    // Pre-allocate synthetic block indices for arms[1..arms.len()]
+                    let base_syn_idx = self.extra_base + self.extra_blocks.len() as u32;
+                    let num_syn = arms.len().saturating_sub(1);
+                    let mut syn_params_slots: Vec<Vec<LocalSlot>> = Vec::with_capacity(num_syn);
+                    let mut syn_discr_ids: Vec<u32> = Vec::with_capacity(num_syn);
+                    let mut syn_local_ids: Vec<Vec<u32>> = Vec::with_capacity(num_syn);
+                    for _ in 0..num_syn {
+                        let d_id = self.alloc_val(discr_info.ir_ty);
+                        let mut l_ids = Vec::with_capacity(carried_slots.len());
+                        for &s in &carried_slots {
+                            l_ids.push(self.alloc_val(self.slot_info(s)?.ir_ty));
+                        }
+                        syn_params_slots.push(carried_slots.clone());
+                        syn_discr_ids.push(d_id);
+                        syn_local_ids.push(l_ids);
+                    }
+
+                    // Populate synthetic blocks for arms[1..]
+                    for k in 0..num_syn {
+                        let arm_val = arms[k + 1].0;
+                        let arm_bb = arms[k + 1].1;
+                        let mut s_env: HashMap<LocalSlot, u32> = HashMap::new();
+                        for (&s, &id) in syn_params_slots[k]
+                            .iter()
+                            .zip(syn_local_ids[k].iter())
+                        {
+                            s_env.insert(s, id);
+                        }
+                        let mut s_instrs = Vec::new();
+                        let c = self.emit_const(&mut s_instrs, discr_info.ir_ty, arm_val as u64);
+                        let eq = self.alloc_val(IntTy::U32);
+                        s_instrs.push(InstrV2::Binary {
+                            dst: eq,
+                            op: BinOpV2::Eq,
+                            op_ty: discr_info.ir_ty,
+                            lhs: syn_discr_ids[k],
+                            rhs: c,
+                        });
+                        let (then_ir, then_args) =
+                            self.edge(arm_bb, &s_env, &mut s_instrs)?;
+                        let (else_ir, else_args) = if k + 1 < num_syn {
+                            let mut a = vec![syn_discr_ids[k]];
+                            a.extend_from_slice(&syn_local_ids[k]);
+                            (base_syn_idx + (k as u32) + 1, a)
+                        } else {
+                            self.edge(otherwise_bb, &s_env, &mut s_instrs)?
+                        };
+                        let mut params = vec![syn_discr_ids[k]];
+                        params.extend_from_slice(&syn_local_ids[k]);
+                        self.extra_blocks.push(BlockV2 {
+                            params,
+                            instrs: s_instrs,
+                            term: TermV2::BrIf {
+                                cond: eq,
+                                then_target: then_ir,
+                                then_args,
+                                else_target: else_ir,
+                                else_args,
+                            },
+                        });
+                    }
+
+                    // First arm in the current block
+                    let c0 = self.emit_const(&mut instrs, discr_info.ir_ty, arms[0].0 as u64);
+                    let eq0 = self.alloc_val(IntTy::U32);
+                    instrs.push(InstrV2::Binary {
+                        dst: eq0,
+                        op: BinOpV2::Eq,
+                        op_ty: discr_info.ir_ty,
+                        lhs: discr_val,
+                        rhs: c0,
+                    });
+                    let (then_ir, then_args) =
+                        self.edge(arms[0].1, &env, &mut instrs)?;
+                    let (else_ir, else_args) = if num_syn > 0 {
+                        let mut a = vec![discr_val];
+                        for &s in &carried_slots {
+                            let (v, _) = self.read_slot(s, &env, &mut instrs)?;
+                            a.push(v);
+                        }
+                        (base_syn_idx, a)
+                    } else {
+                        self.edge(otherwise_bb, &env, &mut instrs)?
+                    };
+                    TermV2::BrIf {
+                        cond: eq0,
+                        then_target: then_ir,
+                        then_args,
+                        else_target: else_ir,
+                        else_args,
+                    }
+                }
+            }
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target,
+                ..
+            } => {
+                let func_ty = self.mono(func.ty(body, tcx));
+                let ops: Vec<&Operand<'tcx>> = args.iter().map(|a| &a.node).collect();
+                // The leaves of the call's result, or `None` when it never returns.
+                let returned = match classify_callee(tcx, func_ty, target.is_none())? {
+                    Callee::Panic => None,
+                    Callee::Function(callee) => {
+                        let callee_idx = *self.module.funcs.get(&callee).ok_or_else(|| {
+                            "internal error: callee instance was not collected".to_string()
+                        })?;
+                        let mut call_args = Vec::new();
+                        if self.module.takes_sp[callee_idx as usize] {
+                            call_args.push(self.callee_sp(&env, &mut instrs)?);
+                        }
+                        for op in &ops {
+                            for (v, _) in self.eval_operand_leaves(op, &env, &mut instrs)? {
+                                call_args.push(v);
+                            }
+                        }
+                        let ret_ty = self.mono(destination.ty(body, tcx).ty);
+                        let abi = RetAbi::of(lower_shape(tcx, ret_ty)?.leaves())?;
+                        let dst = self.alloc_val(abi.ir_ty());
+                        instrs.push(InstrV2::Call {
+                            dst,
+                            callee: callee_idx,
+                            args: call_args,
+                        });
+                        Some(self.unpack_ret(&abi, dst, &mut instrs))
+                    }
+                    Callee::Intrinsic(name) => self.eval_intrinsic(&name, &ops, &env, &mut instrs)?,
+                    Callee::Core(intr) => Some(self.eval_core_call(intr, &ops, &env, &mut instrs)?),
+                };
+                match (returned, target) {
+                    (Some(vals), Some(target_bb)) => {
+                        self.assign_place(destination, vals, &mut env, &mut instrs)?;
+                        let (tgt_ir, edge_args) =
+                            self.edge(*target_bb, &env, &mut instrs)?;
+                        TermV2::Jump {
+                            target: tgt_ir,
+                            args: edge_args,
+                        }
+                    }
+                    _ => {
+                        self.uses_trap = true;
+                        TermV2::Trap
+                    }
+                }
+            }
+            other => {
+                return Err(format!("unsupported MIR terminator `{other:?}`"));
+            }
+        };
+
+        Ok((instrs, ir_term))
+    }
+}
+
 fn lower_function_mir<'a, 'tcx>(
     tcx: TyCtxt<'tcx>,
     name: &str,
     instance: Instance<'tcx>,
-    funcs: &'a HashMap<Instance<'tcx>, u32>,
+    module: &'a ModuleCtx<'tcx>,
+    plan: &'a FramePlan<'tcx>,
+    takes_sp: bool,
     helpers: &'a mut ArithHelpers,
 ) -> Result<LoweredFn, String> {
     let body = tcx.instance_mir(instance.def);
@@ -2151,104 +2467,88 @@ fn lower_function_mir<'a, 'tcx>(
                 shapes.insert(local, shape);
             }
             // Only the signature must be supported unconditionally; a local of another
-            // type is an error where it is used.
+            // type is an error where it is used, unless it lives in the frame.
             Err(e) if local == RETURN_PLACE || local.as_usize() <= body.arg_count => {
                 return Err(format!("signature local {local:?}: {e}"));
             }
             Err(e) => {
-                unsupported.insert(local, e);
+                if !plan.mem_locals.contains_key(&local) {
+                    unsupported.insert(local, e);
+                }
             }
         }
     }
+    // The stack pointer is carried between blocks like the scalar of one more local.
+    let sp_slot = LocalSlot {
+        local: Local::from_usize(body.local_decls.len()),
+        leaf: 0,
+    };
+    shapes.insert(sp_slot.local, Shape::Scalar(int_scalar_info(IntTy::U32)));
     let leaves: HashMap<Local, Vec<ScalarInfo>> =
         shapes.iter().map(|(&l, s)| (l, s.leaves())).collect();
 
     let ret_abi = RetAbi::of(leaves[&RETURN_PLACE].clone())?;
-    let ret_slots: Vec<LocalSlot> = slots_of(
-        LocalSlot {
-            local: RETURN_PLACE,
-            leaf: 0,
-        },
-        leaves[&RETURN_PLACE].len() as u32,
-    )
-    .collect();
-    // One `MiniIR v2` parameter per scalar of every MIR argument.
+    // The stack pointer, then one `MiniIR v2` parameter per scalar of every MIR argument.
     let mut param_slots: Vec<LocalSlot> = Vec::new();
-    let mut param_tys: Vec<IntTy> = Vec::new();
+    if takes_sp {
+        param_slots.push(sp_slot);
+    }
     for i in 1..=body.arg_count {
         let local = Local::from_usize(i);
-        for (leaf, info) in leaves[&local].iter().enumerate() {
-            param_slots.push(LocalSlot {
-                local,
-                leaf: leaf as u32,
-            });
-            param_tys.push(info.ir_ty);
-        }
+        param_slots.extend(slots_of(LocalSlot { local, leaf: 0 }, leaves[&local].len() as u32));
     }
+    let param_tys: Vec<IntTy> = param_slots
+        .iter()
+        .map(|s| leaves[&s.local][s.leaf as usize].ir_ty)
+        .collect();
 
-    // 1. Reachable non-cleanup MIR blocks
-    let (reachable, doomed) = plan_blocks(tcx, instance, body);
-    let mut bb_to_ir: HashMap<BasicBlock, u32> = HashMap::new();
-    for (idx, &bb) in reachable.iter().enumerate() {
-        bb_to_ir.insert(bb, idx as u32);
-    }
+    let reachable = &plan.reachable;
+    let doomed = &plan.doomed;
+    // A function with a frame starts in a block of its own that checks the frame fits.
+    let first_ir = u32::from(plan.frame_size > 0);
+    let mut ctx = FnLowerCtx {
+        tcx,
+        body,
+        instance,
+        module,
+        plan,
+        helpers,
+        shapes,
+        leaves,
+        unsupported,
+        value_types: Vec::new(),
+        consts: Vec::new(),
+        sp_slot,
+        ret_abi,
+        dry: None,
+        defs: BTreeSet::new(),
+        bb_to_ir: HashMap::new(),
+        block_param_slots: Vec::new(),
+        extra_blocks: Vec::new(),
+        extra_base: first_ir + reachable.len() as u32,
+        trap_block_idx: None,
+        uses_linear_mem: false,
+        uses_trap: false,
+    };
 
-    // 2. Standard backward liveness analysis on reachable MIR CFG
+    // 1. What each block reads before assigning it, and what it assigns: a dry run of the
+    //    lowering itself, so the two cannot disagree.
     let mut use_before_def: HashMap<BasicBlock, BTreeSet<LocalSlot>> = HashMap::new();
     let mut block_defs: HashMap<BasicBlock, BTreeSet<LocalSlot>> = HashMap::new();
-    for &bb in &reachable {
-        let bb_data = &body.basic_blocks[bb];
-        let mut defs = BTreeSet::new();
-        let mut uses = BTreeSet::new();
-        if doomed.contains(&bb) {
-            use_before_def.insert(bb, uses);
-            block_defs.insert(bb, defs);
-            continue;
+    for &bb in reachable {
+        if !doomed.contains(&bb) {
+            ctx.dry = Some(BTreeSet::new());
+            ctx.lower_block(bb, HashMap::new())?;
+            ctx.value_types.clear();
+            ctx.consts.clear();
         }
-        for stmt in &bb_data.statements {
-            match &stmt.kind {
-                StatementKind::Assign(assign) => {
-                    let (place, rv) = assign.as_ref();
-                    record_rvalue_uses(rv, &shapes, &defs, &mut uses);
-                    record_place_defs(place, &shapes, &mut defs, &mut uses);
-                }
-                StatementKind::SetDiscriminant { place, .. } => {
-                    if let Ok(PlaceRef::Leaves { first, .. }) = resolve_place(place, &shapes) {
-                        defs.insert(first);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let term = bb_data.terminator();
-        match &term.kind {
-            TerminatorKind::Return => {
-                for &slot in &ret_slots {
-                    record_use(slot, &defs, &mut uses);
-                }
-            }
-            TerminatorKind::SwitchInt { discr, .. } => {
-                record_operand_uses(discr, &shapes, &defs, &mut uses);
-            }
-            TerminatorKind::Assert { cond, .. } => {
-                record_operand_uses(cond, &shapes, &defs, &mut uses);
-            }
-            TerminatorKind::Call {
-                args, destination, ..
-            } => {
-                for arg in args.iter() {
-                    record_operand_uses(&arg.node, &shapes, &defs, &mut uses);
-                }
-                record_place_defs(destination, &shapes, &mut defs, &mut uses);
-            }
-            _ => {}
-        }
-        use_before_def.insert(bb, uses);
-        block_defs.insert(bb, defs);
+        use_before_def.insert(bb, ctx.dry.take().unwrap_or_default());
+        block_defs.insert(bb, std::mem::take(&mut ctx.defs));
     }
 
+    // 2. Standard backward liveness analysis on the reachable MIR CFG
     let mut live_in: BTreeMap<BasicBlock, BTreeSet<LocalSlot>> = BTreeMap::new();
-    for &bb in &reachable {
+    for &bb in reachable {
         live_in.insert(bb, use_before_def[&bb].clone());
     }
     loop {
@@ -2281,431 +2581,124 @@ fn lower_function_mir<'a, 'tcx>(
         }
     }
 
-    // 3. Allocate closed-scope SSA block parameter IDs for every reachable MIR block
-    let mut ctx = FnLowerCtx {
-        tcx,
-        body,
-        instance,
-        funcs,
-        helpers,
-        shapes,
-        leaves,
-        unsupported,
-        value_types: Vec::new(),
-        uses_linear_mem: false,
-        uses_trap: false,
-    };
-
-    let mut block_param_slots: Vec<Vec<LocalSlot>> = Vec::with_capacity(reachable.len());
-    let mut block_param_ids: Vec<Vec<u32>> = Vec::with_capacity(reachable.len());
-    for (idx, &bb) in reachable.iter().enumerate() {
-        let slots: Vec<LocalSlot> = if idx == 0 {
-            param_slots.clone()
-        } else {
-            live_in[&bb].iter().copied().collect()
-        };
+    // 3. Allocate closed-scope SSA block parameter IDs for every block
+    let mut block_param_ids: Vec<Vec<u32>> = Vec::new();
+    let mut add_block = |ctx: &mut FnLowerCtx<'_, 'tcx>, slots: Vec<LocalSlot>| -> Result<(), String> {
         let mut ids = Vec::with_capacity(slots.len());
         for &s in &slots {
             let info = ctx.slot_info(s)?;
             ids.push(ctx.alloc_val(info.ir_ty));
         }
-        block_param_slots.push(slots);
+        ctx.block_param_slots.push(slots);
         block_param_ids.push(ids);
+        Ok(())
+    };
+    if first_ir == 1 {
+        add_block(&mut ctx, param_slots.clone())?;
+    }
+    for (idx, &bb) in reachable.iter().enumerate() {
+        ctx.bb_to_ir.insert(bb, idx as u32 + first_ir);
+        let slots = if idx == 0 && first_ir == 0 {
+            param_slots.clone()
+        } else {
+            live_in[&bb].iter().copied().collect()
+        };
+        add_block(&mut ctx, slots)?;
     }
 
-    let mut ir_blocks: Vec<Option<BlockV2>> = vec![None; reachable.len()];
-    let mut extra_blocks: Vec<BlockV2> = Vec::new();
-    let mut trap_block_idx: Option<u32> = None;
-
-    // Helper: gather SSA edge args for a reachable MIR target block
-    let build_edge_args = |ctx: &mut FnLowerCtx<'_, 'tcx>,
-                           target_bb: BasicBlock,
-                           env: &HashMap<LocalSlot, u32>,
-                           instrs: &mut Vec<InstrV2>|
-     -> Result<(u32, Vec<u32>), String> {
-        let target_ir = *bb_to_ir
-            .get(&target_bb)
-            .ok_or_else(|| format!("edge to non-reachable or cleanup block {target_bb:?}"))?;
-        let mut args = Vec::with_capacity(block_param_slots[target_ir as usize].len());
-        for &s in &block_param_slots[target_ir as usize] {
-            let (v, _) = ctx.read_slot(s, env, instrs)?;
-            args.push(v);
-        }
-        Ok((target_ir, args))
-    };
-
-    // 4. Lower every reachable MIR block
-    for (ir_idx, &bb) in reachable.iter().enumerate() {
-        let bb_data = &body.basic_blocks[bb];
-        let mut env: HashMap<LocalSlot, u32> = HashMap::new();
-        for (&s, &id) in block_param_slots[ir_idx]
-            .iter()
-            .zip(block_param_ids[ir_idx].iter())
-        {
-            env.insert(s, id);
-        }
-        let mut instrs: Vec<InstrV2> = Vec::new();
-
-        if doomed.contains(&bb) {
-            ctx.uses_trap = true;
-            ir_blocks[ir_idx] = Some(BlockV2 {
-                params: block_param_ids[ir_idx].clone(),
-                instrs,
-                term: TermV2::Trap,
+    let mut blocks: Vec<BlockV2> = Vec::with_capacity(block_param_ids.len());
+    if first_ir == 1 {
+        let ids = block_param_ids[0].clone();
+        let env: HashMap<LocalSlot, u32> = param_slots.iter().copied().zip(ids.iter().copied()).collect();
+        let mut instrs = Vec::new();
+        let sp = ctx.read_sp(&env, &mut instrs)?;
+        let room =
+            ctx.emit_binary_const(&mut instrs, BinOpV2::Sub, IntTy::U32, sp, u64::from(module.stack_base));
+        let frame = u64::from(plan.frame_size);
+        let overflow = ctx.emit_binary_const(&mut instrs, BinOpV2::LtU, IntTy::U32, room, frame);
+        let trap = ctx.trap_block();
+        // Arguments that live in the frame move there once it is known to fit.
+        let mut frame_args = (1..=body.arg_count)
+            .map(Local::from_usize)
+            .filter(|l| plan.mem_locals.get(l).is_some_and(|m| m.offset.is_some()))
+            .peekable();
+        let (next, next_args) = if frame_args.peek().is_none() {
+            ctx.edge(START_BLOCK, &env, &mut instrs)?
+        } else {
+            let mut init_ids = Vec::with_capacity(param_slots.len());
+            for &s in &param_slots {
+                let info = ctx.slot_info(s)?;
+                init_ids.push(ctx.alloc_val(info.ir_ty));
+            }
+            let init_env: HashMap<LocalSlot, u32> =
+                param_slots.iter().copied().zip(init_ids.iter().copied()).collect();
+            let mut init = Vec::new();
+            for local in frame_args {
+                let in_frame = plan.mem_locals[&local];
+                let count = ctx.leaves[&local].len() as u32;
+                let mut vals = Vec::with_capacity(count as usize);
+                for slot in slots_of(LocalSlot { local, leaf: 0 }, count) {
+                    vals.push(ctx.read_slot(slot, &init_env, &mut init)?);
+                }
+                let addr = ctx.frame_addr(in_frame, &init_env, &mut init)?;
+                ctx.store_ty(&mut init, addr, in_frame.ty, vals)?;
+            }
+            let (target, args) = ctx.edge(START_BLOCK, &init_env, &mut init)?;
+            let idx = ctx.extra_base + ctx.extra_blocks.len() as u32;
+            ctx.extra_blocks.push(BlockV2 {
+                params: init_ids,
+                instrs: init,
+                term: TermV2::Jump { target, args },
             });
-            continue;
-        }
-
-        for stmt in &bb_data.statements {
-            match &stmt.kind {
-                StatementKind::Assign(assign) => {
-                    let (place, rv) = assign.as_ref();
-                    let dst_shape = match ctx.resolve(place)? {
-                        PlaceRef::Leaves { shape, .. } => shape,
-                        PlaceRef::Deref(local) => Shape::Scalar(ctx.pointee(local)?.scalar()),
-                    };
-                    // A zero-sized value has nothing to compute.
-                    if dst_shape.leaf_count() == 0 {
-                        continue;
-                    }
-                    let vals = ctx.eval_rvalue_leaves(rv, &dst_shape, &env, &mut instrs)?;
-                    ctx.assign_place(place, vals, &mut env, &mut instrs)?;
-                }
-                StatementKind::SetDiscriminant {
-                    place,
-                    variant_index,
-                } => {
-                    let PlaceRef::Leaves {
-                        first,
-                        shape: Shape::Enum { tag, variants },
-                    } = ctx.resolve(place)?
-                    else {
-                        return Err(format!("unsupported MIR statement `{:?}`", stmt.kind));
-                    };
-                    let discr = variants[variant_index.as_usize()].discr;
-                    let tag_val = ctx.emit_const(&mut instrs, tag, discr);
-                    env.insert(first, tag_val);
-                }
-                // An optimization hint with no effect.
-                StatementKind::Intrinsic(hint)
-                    if matches!(**hint, NonDivergingIntrinsic::Assume(_)) => {}
-                StatementKind::StorageLive(_)
-                | StatementKind::StorageDead(_)
-                | StatementKind::Nop
-                | StatementKind::FakeRead(_)
-                | StatementKind::PlaceMention(_)
-                | StatementKind::Coverage(_)
-                | StatementKind::ConstEvalCounter
-                | StatementKind::AscribeUserType(..) => {}
-                other => {
-                    return Err(format!("unsupported MIR statement `{other:?}`"));
-                }
-            }
-        }
-
-        let term = bb_data.terminator();
-        let ir_term = match &term.kind {
-            TerminatorKind::Return => {
-                let mut vals = Vec::with_capacity(ret_slots.len());
-                for &slot in &ret_slots {
-                    vals.push(ctx.read_slot(slot, &env, &mut instrs)?.0);
-                }
-                TermV2::Return {
-                    val: ctx.pack_ret(&ret_abi, &vals, &mut instrs),
-                }
-            }
-            // Reaching it is undefined behavior, which a trap refines.
-            TerminatorKind::Unreachable => {
-                ctx.uses_trap = true;
-                TermV2::Trap
-            }
-            TerminatorKind::Goto { target, .. } => {
-                let (tgt_ir, args) = build_edge_args(&mut ctx, *target, &env, &mut instrs)?;
-                TermV2::Jump {
-                    target: tgt_ir,
-                    args,
-                }
-            }
-            TerminatorKind::Assert {
-                cond,
-                expected,
-                msg: _,
-                target,
-                unwind: _,
-            } => {
-                let (cond_val, _) = ctx.eval_operand(cond, &env, &mut instrs)?;
-                let (tgt_ir, tgt_args) = build_edge_args(&mut ctx, *target, &env, &mut instrs)?;
-                let trap_ir = match trap_block_idx {
-                    Some(idx) => idx,
-                    None => {
-                        let idx = (reachable.len() + extra_blocks.len()) as u32;
-                        extra_blocks.push(BlockV2 {
-                            params: Vec::new(),
-                            instrs: Vec::new(),
-                            term: TermV2::Trap,
-                        });
-                        trap_block_idx = Some(idx);
-                        ctx.uses_trap = true;
-                        idx
-                    }
-                };
-                if *expected {
-                    TermV2::BrIf {
-                        cond: cond_val,
-                        then_target: tgt_ir,
-                        then_args: tgt_args,
-                        else_target: trap_ir,
-                        else_args: Vec::new(),
-                    }
-                } else {
-                    TermV2::BrIf {
-                        cond: cond_val,
-                        then_target: trap_ir,
-                        then_args: Vec::new(),
-                        else_target: tgt_ir,
-                        else_args: tgt_args,
-                    }
-                }
-            }
-            TerminatorKind::Drop { place, target, .. } => {
-                let place_ty = ctx.mono(place.ty(body, tcx).ty);
-                let typing_env = ty::TypingEnv::fully_monomorphized();
-                if place_ty.needs_drop(tcx, typing_env) {
-                    return Err(format!(
-                        "unsupported MIR Drop terminator for type `{place_ty:?}` with non-trivial drop glue"
-                    ));
-                }
-                let (tgt_ir, args) = build_edge_args(&mut ctx, *target, &env, &mut instrs)?;
-                TermV2::Jump {
-                    target: tgt_ir,
-                    args,
-                }
-            }
-            TerminatorKind::SwitchInt { discr, targets } => {
-                let (discr_val, discr_info) = ctx.eval_operand(discr, &env, &mut instrs)?;
-                let arms: Vec<(u128, BasicBlock)> = targets.iter().collect();
-                let otherwise_bb = targets.otherwise();
-
-                if arms.len() == 1 && arms[0].0 == 0 {
-                    // Fast path for `if cond` (`SwitchInt(cond) [0: else_bb, otherwise: then_bb]`)
-                    let (else_ir, else_args) =
-                        build_edge_args(&mut ctx, arms[0].1, &env, &mut instrs)?;
-                    let (then_ir, then_args) =
-                        build_edge_args(&mut ctx, otherwise_bb, &env, &mut instrs)?;
-                    TermV2::BrIf {
-                        cond: discr_val,
-                        then_target: then_ir,
-                        then_args,
-                        else_target: else_ir,
-                        else_args,
-                    }
-                } else if arms.len() == 1 {
-                    let c = ctx.emit_const(&mut instrs, discr_info.ir_ty, arms[0].0 as u64);
-                    let eq = ctx.alloc_val(IntTy::U32);
-                    instrs.push(InstrV2::Binary {
-                        dst: eq,
-                        op: BinOpV2::Eq,
-                        op_ty: discr_info.ir_ty,
-                        lhs: discr_val,
-                        rhs: c,
-                    });
-                    let (then_ir, then_args) =
-                        build_edge_args(&mut ctx, arms[0].1, &env, &mut instrs)?;
-                    let (else_ir, else_args) =
-                        build_edge_args(&mut ctx, otherwise_bb, &env, &mut instrs)?;
-                    TermV2::BrIf {
-                        cond: eq,
-                        then_target: then_ir,
-                        then_args,
-                        else_target: else_ir,
-                        else_args,
-                    }
-                } else {
-                    // Multi-arm `SwitchInt`: chain synthetic dispatch blocks carrying all live locals + discr.
-                    let mut live_union: BTreeSet<LocalSlot> = BTreeSet::new();
-                    for &(_, tgt) in &arms {
-                        if let Some(&ir_t) = bb_to_ir.get(&tgt) {
-                            live_union.extend(block_param_slots[ir_t as usize].iter().copied());
-                        }
-                    }
-                    if let Some(&ir_o) = bb_to_ir.get(&otherwise_bb) {
-                        live_union.extend(block_param_slots[ir_o as usize].iter().copied());
-                    }
-                    let carried_slots: Vec<LocalSlot> = live_union.into_iter().collect();
-
-                    // Pre-allocate synthetic block indices for arms[1..arms.len()]
-                    let base_syn_idx = (reachable.len() + extra_blocks.len()) as u32;
-                    let num_syn = arms.len().saturating_sub(1);
-                    let mut syn_params_slots: Vec<Vec<LocalSlot>> = Vec::with_capacity(num_syn);
-                    let mut syn_discr_ids: Vec<u32> = Vec::with_capacity(num_syn);
-                    let mut syn_local_ids: Vec<Vec<u32>> = Vec::with_capacity(num_syn);
-                    for _ in 0..num_syn {
-                        let d_id = ctx.alloc_val(discr_info.ir_ty);
-                        let mut l_ids = Vec::with_capacity(carried_slots.len());
-                        for &s in &carried_slots {
-                            l_ids.push(ctx.alloc_val(ctx.slot_info(s)?.ir_ty));
-                        }
-                        syn_params_slots.push(carried_slots.clone());
-                        syn_discr_ids.push(d_id);
-                        syn_local_ids.push(l_ids);
-                    }
-
-                    // Populate synthetic blocks for arms[1..]
-                    for k in 0..num_syn {
-                        let arm_val = arms[k + 1].0;
-                        let arm_bb = arms[k + 1].1;
-                        let mut s_env: HashMap<LocalSlot, u32> = HashMap::new();
-                        for (&s, &id) in syn_params_slots[k]
-                            .iter()
-                            .zip(syn_local_ids[k].iter())
-                        {
-                            s_env.insert(s, id);
-                        }
-                        let mut s_instrs = Vec::new();
-                        let c = ctx.emit_const(&mut s_instrs, discr_info.ir_ty, arm_val as u64);
-                        let eq = ctx.alloc_val(IntTy::U32);
-                        s_instrs.push(InstrV2::Binary {
-                            dst: eq,
-                            op: BinOpV2::Eq,
-                            op_ty: discr_info.ir_ty,
-                            lhs: syn_discr_ids[k],
-                            rhs: c,
-                        });
-                        let (then_ir, then_args) =
-                            build_edge_args(&mut ctx, arm_bb, &s_env, &mut s_instrs)?;
-                        let (else_ir, else_args) = if k + 1 < num_syn {
-                            let mut a = vec![syn_discr_ids[k]];
-                            a.extend_from_slice(&syn_local_ids[k]);
-                            (base_syn_idx + (k as u32) + 1, a)
-                        } else {
-                            build_edge_args(&mut ctx, otherwise_bb, &s_env, &mut s_instrs)?
-                        };
-                        let mut params = vec![syn_discr_ids[k]];
-                        params.extend_from_slice(&syn_local_ids[k]);
-                        extra_blocks.push(BlockV2 {
-                            params,
-                            instrs: s_instrs,
-                            term: TermV2::BrIf {
-                                cond: eq,
-                                then_target: then_ir,
-                                then_args,
-                                else_target: else_ir,
-                                else_args,
-                            },
-                        });
-                    }
-
-                    // First arm in the current block
-                    let c0 = ctx.emit_const(&mut instrs, discr_info.ir_ty, arms[0].0 as u64);
-                    let eq0 = ctx.alloc_val(IntTy::U32);
-                    instrs.push(InstrV2::Binary {
-                        dst: eq0,
-                        op: BinOpV2::Eq,
-                        op_ty: discr_info.ir_ty,
-                        lhs: discr_val,
-                        rhs: c0,
-                    });
-                    let (then_ir, then_args) =
-                        build_edge_args(&mut ctx, arms[0].1, &env, &mut instrs)?;
-                    let (else_ir, else_args) = if num_syn > 0 {
-                        let mut a = vec![discr_val];
-                        for &s in &carried_slots {
-                            let (v, _) = ctx.read_slot(s, &env, &mut instrs)?;
-                            a.push(v);
-                        }
-                        (base_syn_idx, a)
-                    } else {
-                        build_edge_args(&mut ctx, otherwise_bb, &env, &mut instrs)?
-                    };
-                    TermV2::BrIf {
-                        cond: eq0,
-                        then_target: then_ir,
-                        then_args,
-                        else_target: else_ir,
-                        else_args,
-                    }
-                }
-            }
-            TerminatorKind::Call {
-                func,
-                args,
-                destination,
-                target,
-                ..
-            } => {
-                let func_ty = ctx.mono(func.ty(body, tcx));
-                let ops: Vec<&Operand<'tcx>> = args.iter().map(|a| &a.node).collect();
-                // The leaves of the call's result, or `None` when it never returns.
-                let returned = match classify_callee(tcx, func_ty, target.is_none())? {
-                    Callee::Panic => None,
-                    Callee::Function(callee) => {
-                        let callee_idx = *ctx.funcs.get(&callee).ok_or_else(|| {
-                            "internal error: callee instance was not collected".to_string()
-                        })?;
-                        let mut call_args = Vec::new();
-                        for op in &ops {
-                            for (v, _) in ctx.eval_operand_leaves(op, &env, &mut instrs)? {
-                                call_args.push(v);
-                            }
-                        }
-                        let ret_ty = ctx.mono(destination.ty(body, tcx).ty);
-                        let abi = RetAbi::of(lower_shape(tcx, ret_ty)?.leaves())?;
-                        let dst = ctx.alloc_val(abi.ir_ty());
-                        instrs.push(InstrV2::Call {
-                            dst,
-                            callee: callee_idx,
-                            args: call_args,
-                        });
-                        Some(ctx.unpack_ret(&abi, dst, &mut instrs))
-                    }
-                    Callee::Intrinsic(name) => ctx.eval_intrinsic(&name, &ops, &env, &mut instrs)?,
-                    Callee::Core(intr) => Some(ctx.eval_core_call(intr, &ops, &env, &mut instrs)?),
-                };
-                match (returned, target) {
-                    (Some(vals), Some(target_bb)) => {
-                        ctx.assign_place(destination, vals, &mut env, &mut instrs)?;
-                        let (tgt_ir, edge_args) =
-                            build_edge_args(&mut ctx, *target_bb, &env, &mut instrs)?;
-                        TermV2::Jump {
-                            target: tgt_ir,
-                            args: edge_args,
-                        }
-                    }
-                    _ => {
-                        ctx.uses_trap = true;
-                        TermV2::Trap
-                    }
-                }
-            }
-            other => {
-                return Err(format!("unsupported MIR terminator `{other:?}`"));
-            }
+            (idx, ids.clone())
         };
-
-        ir_blocks[ir_idx] = Some(BlockV2 {
-            params: block_param_ids[ir_idx].clone(),
+        blocks.push(BlockV2 {
+            params: ids,
             instrs,
-            term: ir_term,
+            term: TermV2::BrIf {
+                cond: overflow,
+                then_target: trap,
+                then_args: Vec::new(),
+                else_target: next,
+                else_args: next_args,
+            },
         });
     }
 
-    let mut blocks: Vec<BlockV2> = ir_blocks
-        .into_iter()
-        .map(|b| b.expect("every reachable block lowered"))
-        .collect();
-    blocks.extend(extra_blocks);
+    // 4. Lower every reachable MIR block
+    for &bb in reachable {
+        let ir_idx = ctx.bb_to_ir[&bb] as usize;
+        let params = block_param_ids[ir_idx].clone();
+        let (instrs, term) = if doomed.contains(&bb) {
+            ctx.uses_trap = true;
+            (Vec::new(), TermV2::Trap)
+        } else {
+            let env: HashMap<LocalSlot, u32> = ctx.block_param_slots[ir_idx]
+                .iter()
+                .copied()
+                .zip(params.iter().copied())
+                .collect();
+            ctx.lower_block(bb, env)?
+        };
+        blocks.push(BlockV2 {
+            params,
+            instrs,
+            term,
+        });
+    }
+    blocks.append(&mut ctx.extra_blocks);
 
     let func = FunctionV2 {
         name: name.as_bytes().to_vec(),
         value_types: ctx.value_types,
         param_count: param_tys.len() as u32,
-        ret_ty: ret_abi.ir_ty(),
+        ret_ty: ctx.ret_abi.ir_ty(),
         blocks,
     };
 
     Ok(LoweredFn {
+        ret_ty: func.ret_ty,
         func,
-        ret_ty: ret_abi.ir_ty(),
         param_tys,
         uses_linear_mem: ctx.uses_linear_mem,
         uses_trap: ctx.uses_trap,
