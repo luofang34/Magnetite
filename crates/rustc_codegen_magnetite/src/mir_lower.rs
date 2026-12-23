@@ -57,6 +57,9 @@
 //!   constant: each block parameter has the range its values lie in, each block the
 //!   comparisons of its parameters that earlier branches made (`known`). An index the
 //!   bound of its loop keeps inside the array is not checked.
+//! - A multiplication or division one operand of which turns out a constant only then is
+//!   done as the lowering does one it sees the constant of (`helper`): the helpers stay
+//!   calls until the passes above have run, and take the place of the calls left after.
 //! - Within a block, an operation made before is not made again, bytes loaded or stored
 //!   before are not loaded again while nothing can have written them, and the constants
 //!   in an address are added last, where the load or store holds them (`local`).
@@ -103,6 +106,7 @@ use rustc_target::spec::Arch;
 mod branch;
 mod data;
 mod frame;
+mod helper;
 mod indirect;
 mod inline;
 mod known;
@@ -990,46 +994,64 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     }
 
     // A function seen from outside the module stays, whatever becomes of the calls of it.
-    let mut kept: Vec<bool> = func_names
-        .iter()
-        .map(|name| public.contains(name))
-        .collect();
-    if !kept.contains(&true) {
-        kept[0] = true;
-    }
-    let dropped = inline::inline_calls(&mut functions, &mut stack, &kept, inline::Policy::Sized);
-    inline::drop_functions(
-        &dropped,
-        &mut functions,
-        &mut stack,
-        &mut func_names,
-        &mut func_param_types,
-        &mut func_ret_types,
-    );
-    // What counts a loop's rounds may be in the frame until the frame pass has it in a
-    // value, and an array stays in the frame until the loop over it is written out.
-    for _ in 0..UNROLL_ROUNDS {
-        let mut written = false;
-        for (f, info) in functions.iter_mut().zip(&mut stack) {
-            written |= unroll::write_out_loops(f, info);
+    let kept_of = |names: &[String]| {
+        let mut kept: Vec<bool> = names.iter().map(|name| public.contains(name)).collect();
+        if !kept.contains(&true) {
+            kept[0] = true;
         }
-        frame::keep_frames_in_values(&mut functions, &stack);
-        if !written {
-            break;
+        kept
+    };
+    let helpers_of = |names: &[String]| -> Vec<Option<helper::Helper>> {
+        let named = |name: &String| crate::arith_helpers::named(name.as_bytes());
+        names.iter().map(named).collect()
+    };
+    // The arithmetic helpers stay calls until the constants that reach them are known: a
+    // call one settles is then no call (`helper`), and the others take the body in after.
+    for helpers_too in [false, true] {
+        let helpers = helpers_of(&func_names);
+        let may: Vec<bool> = helpers.iter().map(|h| h.is_some() == helpers_too).collect();
+        let kept = kept_of(&func_names);
+        let policy = inline::Policy::Sized;
+        let dropped = inline::inline_calls(&mut functions, &mut stack, &kept, &may, policy);
+        inline::drop_functions(
+            &dropped,
+            &mut functions,
+            &mut stack,
+            &mut func_names,
+            &mut func_param_types,
+            &mut func_ret_types,
+        );
+        if !helpers_too {
+            // What counts a loop's rounds may be in the frame until the frame pass has it
+            // in a value, and an array stays in the frame until the loop over it is
+            // written out.
+            for _ in 0..UNROLL_ROUNDS {
+                let mut written = false;
+                for (f, info) in functions.iter_mut().zip(&mut stack) {
+                    written |= unroll::write_out_loops(f, info);
+                }
+                frame::keep_frames_in_values(&mut functions, &stack);
+                if !written {
+                    break;
+                }
+            }
+        }
+        let helpers = helpers_of(&func_names);
+        for f in &mut functions {
+            prune::drop_unread(f);
+            // A branch that went leaves less to know against in the blocks after it.
+            for _ in 0..KNOWN_ROUNDS {
+                if !known::settle(f, &helpers) {
+                    break;
+                }
+                prune::drop_unread(f);
+                inline::join_blocks(f, &mut frame::StackInfo::default());
+            }
+            local::share(f);
+            prune::drop_unread(f);
         }
     }
     for f in &mut functions {
-        prune::drop_unread(f);
-        // A branch that went leaves less to know against in the blocks after it.
-        for _ in 0..KNOWN_ROUNDS {
-            if !known::settle(f) {
-                break;
-            }
-            prune::drop_unread(f);
-            inline::join_blocks(f, &mut frame::StackInfo::default());
-        }
-        local::share(f);
-        prune::drop_unread(f);
         // A condition the last round stopped testing may have been all that read another.
         while branch::test_values(f) {
             prune::drop_unread(f);

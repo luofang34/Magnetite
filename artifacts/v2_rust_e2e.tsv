@@ -17,7 +17,7 @@ insns	app_bit_tricks	rv32i	rustc-llvm-O3	59369
 insns	app_crc32_table	rv32i	magnetite	156680
 insns	app_crc32_table	rv32i	rustc-llvm-O0	282832
 insns	app_crc32_table	rv32i	rustc-llvm-O3	68336
-insns	app_fir_filter	rv32i	magnetite	1075808
+insns	app_fir_filter	rv32i	magnetite	989304
 insns	app_fir_filter	rv32i	rustc-llvm-O0	1972608
 insns	app_fir_filter	rv32i	rustc-llvm-O3	112896
 insns	app_matrix	rv32i	magnetite	1018618
@@ -26,10 +26,10 @@ insns	app_matrix	rv32i	rustc-llvm-O3	1226128
 insns	app_ring_buffer	rv32i	magnetite	231292
 insns	app_ring_buffer	rv32i	rustc-llvm-O0	376847
 insns	app_ring_buffer	rv32i	rustc-llvm-O3	131005
-insns	app_sha256_block	rv32i	magnetite	535424
+insns	app_sha256_block	rv32i	magnetite	517952
 insns	app_sha256_block	rv32i	rustc-llvm-O0	3212352
 insns	app_sha256_block	rv32i	rustc-llvm-O3	314944
-insns	app_siphash	rv32i	magnetite	73166
+insns	app_siphash	rv32i	magnetite	72092
 insns	app_siphash	rv32i	rustc-llvm-O0	306824
 insns	app_siphash	rv32i	rustc-llvm-O3	31022
 insns	app_sort_search	rv32i	magnetite	376640
@@ -77,7 +77,7 @@ insns	bit_counts	rv32i	rustc-llvm-O3	6119
 insns	bit_counts_wide	rv32i	magnetite	25088
 insns	bit_counts_wide	rv32i	rustc-llvm-O0	30030
 insns	bit_counts_wide	rv32i	rustc-llvm-O3	27991
-insns	block_reloads	rv32i	magnetite	18816
+insns	block_reloads	rv32i	magnetite	17920
 insns	block_reloads	rv32i	rustc-llvm-O0	45056
 insns	block_reloads	rv32i	rustc-llvm-O3	7360
 insns	bool_char_fields	rv32i	magnetite	3696
@@ -104,7 +104,7 @@ insns	checked_arith	rv32i	rustc-llvm-O3	192
 insns	checked_mul_wide_const	rv32i	magnetite	526893
 insns	checked_mul_wide_const	rv32i	rustc-llvm-O0	27283652
 insns	checked_mul_wide_const	rv32i	rustc-llvm-O3	7883705
-insns	checked_mul_widths	rv32i	magnetite	1664330
+insns	checked_mul_widths	rv32i	magnetite	1660821
 insns	checked_mul_widths	rv32i	rustc-llvm-O0	11611492
 insns	checked_mul_widths	rv32i	rustc-llvm-O3	6824283
 insns	checked_ops_option	rv32i	magnetite	5132
@@ -131,7 +131,7 @@ insns	const_aggregates	rv32i	rustc-llvm-O3	1988
 insns	const_local_table	rv32i	magnetite	67128
 insns	const_local_table	rv32i	rustc-llvm-O0	307383
 insns	const_local_table	rv32i	rustc-llvm-O3	179575
-insns	div_const_signed	rv32i	magnetite	914034
+insns	div_const_signed	rv32i	magnetite	593876
 insns	div_const_signed	rv32i	rustc-llvm-O0	4111594
 insns	div_const_signed	rv32i	rustc-llvm-O3	1999823
 insns	div_const_unsigned	rv32i	magnetite	540800
@@ -170,7 +170,7 @@ insns	dyn_trait	rv32i	rustc-llvm-O3	576
 insns	dyn_unused_method	rv32i	magnetite	1476
 insns	dyn_unused_method	rv32i	rustc-llvm-O0	1788
 insns	dyn_unused_method	rv32i	rustc-llvm-O3	990
-insns	dyn_wide_results	rv32i	magnetite	43351
+insns	dyn_wide_results	rv32i	magnetite	44787
 insns	dyn_wide_results	rv32i	rustc-llvm-O0	116882
 insns	dyn_wide_results	rv32i	rustc-llvm-O3	99583
 insns	early_return_match	rv32i	magnetite	1552
@@ -215,7 +215,7 @@ insns	fn_pointer_table	rv32i	rustc-llvm-O3	26810
 insns	fn_pointer_vm	rv32i	magnetite	61415
 insns	fn_pointer_vm	rv32i	rustc-llvm-O0	66368
 insns	fn_pointer_vm	rv32i	rustc-llvm-O3	38274
-insns	fn_pointer_wide_args	rv32i	magnetite	12114
+insns	fn_pointer_wide_args	rv32i	magnetite	12054
 insns	fn_pointer_wide_args	rv32i	rustc-llvm-O0	11926
 insns	fn_pointer_wide_args	rv32i	rustc-llvm-O3	7117
 insns	for_range	rv32i	magnetite	42192
@@ -233,7 +233,7 @@ insns	frame_raw_pointer_walk	rv32i	rustc-llvm-O3	1024
 insns	frame_refs_into_recursion	rv32i	magnetite	32880
 insns	frame_refs_into_recursion	rv32i	rustc-llvm-O0	27280
 insns	frame_refs_into_recursion	rv32i	rustc-llvm-O3	22544
-insns	frame_widths_in_loops	rv32i	magnetite	45711
+insns	frame_widths_in_loops	rv32i	magnetite	30212
 insns	frame_widths_in_loops	rv32i	rustc-llvm-O0	197407
 insns	frame_widths_in_loops	rv32i	rustc-llvm-O3	19803
 insns	generic_closure_arg	rv32i	magnetite	9454
@@ -257,7 +257,7 @@ insns	inline_recursive_pair	rv32i	rustc-llvm-O3	17045
 insns	iter_sum	rv32i	magnetite	4544
 insns	iter_sum	rv32i	rustc-llvm-O0	10816
 insns	iter_sum	rv32i	rustc-llvm-O3	256
-insns	large_array_copy	rv32i	magnetite	278532
+insns	large_array_copy	rv32i	magnetite	275972
 insns	large_array_copy	rv32i	rustc-llvm-O0	414059
 insns	large_array_copy	rv32i	rustc-llvm-O3	200727
 insns	loop_break_value	rv32i	magnetite	712
@@ -269,7 +269,7 @@ insns	loop_checks_kept	rv32i	rustc-llvm-O3	2006
 insns	loop_checks_proved	rv32i	magnetite	92160
 insns	loop_checks_proved	rv32i	rustc-llvm-O0	530304
 insns	loop_checks_proved	rv32i	rustc-llvm-O3	28480
-insns	loops_written_out	rv32i	magnetite	98617
+insns	loops_written_out	rv32i	magnetite	78458
 insns	loops_written_out	rv32i	rustc-llvm-O0	389623
 insns	loops_written_out	rv32i	rustc-llvm-O3	27166
 insns	many_args	rv32i	magnetite	384
@@ -290,7 +290,7 @@ insns	min_max	rv32i	rustc-llvm-O3	676
 insns	min_max_wide	rv32i	magnetite	3328
 insns	min_max_wide	rv32i	rustc-llvm-O0	10098
 insns	min_max_wide	rv32i	rustc-llvm-O3	2009
-insns	mul_const	rv32i	magnetite	89024
+insns	mul_const	rv32i	magnetite	89920
 insns	mul_const	rv32i	rustc-llvm-O0	217792
 insns	mul_const	rv32i	rustc-llvm-O3	207360
 insns	mut_ref_local	rv32i	magnetite	384
@@ -374,7 +374,7 @@ insns	saturating	rv32i	rustc-llvm-O3	724
 insns	saturating_signed	rv32i	magnetite	8320
 insns	saturating_signed	rv32i	rustc-llvm-O0	104638
 insns	saturating_signed	rv32i	rustc-llvm-O3	3610
-insns	signed_div	rv32i	magnetite	12728
+insns	signed_div	rv32i	magnetite	12539
 insns	signed_div	rv32i	rustc-llvm-O0	13558
 insns	signed_div	rv32i	rustc-llvm-O3	11090
 insns	size_of_val	rv32i	magnetite	1920
@@ -416,7 +416,7 @@ insns	static_table	rv32i	rustc-llvm-O3	448
 insns	str_len	rv32i	magnetite	1412
 insns	str_len	rv32i	rustc-llvm-O0	1566
 insns	str_len	rv32i	rustc-llvm-O3	192
-insns	struct_by_value	rv32i	magnetite	1705
+insns	struct_by_value	rv32i	magnetite	448
 insns	struct_by_value	rv32i	rustc-llvm-O0	10547
 insns	struct_by_value	rv32i	rustc-llvm-O3	256
 insns	struct_local	rv32i	magnetite	448
@@ -491,7 +491,7 @@ size	app_bit_tricks	rv32i	rustc-llvm-O3	1340
 size	app_crc32_table	rv32i	magnetite	3756
 size	app_crc32_table	rv32i	rustc-llvm-O0	1820
 size	app_crc32_table	rv32i	rustc-llvm-O3	696
-size	app_fir_filter	rv32i	magnetite	644
+size	app_fir_filter	rv32i	magnetite	1060
 size	app_fir_filter	rv32i	rustc-llvm-O0	1972
 size	app_fir_filter	rv32i	rustc-llvm-O3	464
 size	app_matrix	rv32i	magnetite	1316
@@ -500,10 +500,10 @@ size	app_matrix	rv32i	rustc-llvm-O3	2564
 size	app_ring_buffer	rv32i	magnetite	2408
 size	app_ring_buffer	rv32i	rustc-llvm-O0	4196
 size	app_ring_buffer	rv32i	rustc-llvm-O3	1212
-size	app_sha256_block	rv32i	magnetite	2928
+size	app_sha256_block	rv32i	magnetite	2840
 size	app_sha256_block	rv32i	rustc-llvm-O0	6328
 size	app_sha256_block	rv32i	rustc-llvm-O3	812
-size	app_siphash	rv32i	magnetite	1680
+size	app_siphash	rv32i	magnetite	1616
 size	app_siphash	rv32i	rustc-llvm-O0	3996
 size	app_siphash	rv32i	rustc-llvm-O3	2048
 size	app_sort_search	rv32i	magnetite	1836
@@ -551,7 +551,7 @@ size	bit_counts	rv32i	rustc-llvm-O3	328
 size	bit_counts_wide	rv32i	magnetite	1568
 size	bit_counts_wide	rv32i	rustc-llvm-O0	1320
 size	bit_counts_wide	rv32i	rustc-llvm-O3	1388
-size	block_reloads	rv32i	magnetite	1120
+size	block_reloads	rv32i	magnetite	1044
 size	block_reloads	rv32i	rustc-llvm-O0	3652
 size	block_reloads	rv32i	rustc-llvm-O3	460
 size	bool_char_fields	rv32i	magnetite	276
@@ -578,7 +578,7 @@ size	checked_arith	rv32i	rustc-llvm-O3	12
 size	checked_mul_wide_const	rv32i	magnetite	3028
 size	checked_mul_wide_const	rv32i	rustc-llvm-O0	4252
 size	checked_mul_wide_const	rv32i	rustc-llvm-O3	2680
-size	checked_mul_widths	rv32i	magnetite	2236
+size	checked_mul_widths	rv32i	magnetite	3148
 size	checked_mul_widths	rv32i	rustc-llvm-O0	4180
 size	checked_mul_widths	rv32i	rustc-llvm-O3	2628
 size	checked_ops_option	rv32i	magnetite	316
@@ -605,7 +605,7 @@ size	const_aggregates	rv32i	rustc-llvm-O3	128
 size	const_local_table	rv32i	magnetite	1588
 size	const_local_table	rv32i	rustc-llvm-O0	2676
 size	const_local_table	rv32i	rustc-llvm-O3	1792
-size	div_const_signed	rv32i	magnetite	2428
+size	div_const_signed	rv32i	magnetite	2312
 size	div_const_signed	rv32i	rustc-llvm-O0	3628
 size	div_const_signed	rv32i	rustc-llvm-O3	2256
 size	div_const_unsigned	rv32i	magnetite	2788
@@ -644,7 +644,7 @@ size	dyn_trait	rv32i	rustc-llvm-O3	60
 size	dyn_unused_method	rv32i	magnetite	136
 size	dyn_unused_method	rv32i	rustc-llvm-O0	1628
 size	dyn_unused_method	rv32i	rustc-llvm-O3	100
-size	dyn_wide_results	rv32i	magnetite	1580
+size	dyn_wide_results	rv32i	magnetite	1608
 size	dyn_wide_results	rv32i	rustc-llvm-O0	2308
 size	dyn_wide_results	rv32i	rustc-llvm-O3	1192
 size	early_return_match	rv32i	magnetite	124
@@ -689,7 +689,7 @@ size	fn_pointer_table	rv32i	rustc-llvm-O3	960
 size	fn_pointer_vm	rv32i	magnetite	1104
 size	fn_pointer_vm	rv32i	rustc-llvm-O0	1460
 size	fn_pointer_vm	rv32i	rustc-llvm-O3	1012
-size	fn_pointer_wide_args	rv32i	magnetite	1176
+size	fn_pointer_wide_args	rv32i	magnetite	1160
 size	fn_pointer_wide_args	rv32i	rustc-llvm-O0	1680
 size	fn_pointer_wide_args	rv32i	rustc-llvm-O3	748
 size	for_range	rv32i	magnetite	64
@@ -707,7 +707,7 @@ size	frame_raw_pointer_walk	rv32i	rustc-llvm-O3	64
 size	frame_refs_into_recursion	rv32i	magnetite	480
 size	frame_refs_into_recursion	rv32i	rustc-llvm-O0	428
 size	frame_refs_into_recursion	rv32i	rustc-llvm-O3	312
-size	frame_widths_in_loops	rv32i	magnetite	412
+size	frame_widths_in_loops	rv32i	magnetite	344
 size	frame_widths_in_loops	rv32i	rustc-llvm-O0	1064
 size	frame_widths_in_loops	rv32i	rustc-llvm-O3	404
 size	generic_closure_arg	rv32i	magnetite	104
@@ -731,7 +731,7 @@ size	inline_recursive_pair	rv32i	rustc-llvm-O3	332
 size	iter_sum	rv32i	magnetite	152
 size	iter_sum	rv32i	rustc-llvm-O0	456
 size	iter_sum	rv32i	rustc-llvm-O3	16
-size	large_array_copy	rv32i	magnetite	1336
+size	large_array_copy	rv32i	magnetite	1332
 size	large_array_copy	rv32i	rustc-llvm-O0	3992
 size	large_array_copy	rv32i	rustc-llvm-O3	2432
 size	loop_break_value	rv32i	magnetite	44
@@ -743,7 +743,7 @@ size	loop_checks_kept	rv32i	rustc-llvm-O3	904
 size	loop_checks_proved	rv32i	magnetite	1524
 size	loop_checks_proved	rv32i	rustc-llvm-O0	2416
 size	loop_checks_proved	rv32i	rustc-llvm-O3	1780
-size	loops_written_out	rv32i	magnetite	2160
+size	loops_written_out	rv32i	magnetite	1716
 size	loops_written_out	rv32i	rustc-llvm-O0	4372
 size	loops_written_out	rv32i	rustc-llvm-O3	1196
 size	many_args	rv32i	magnetite	24
@@ -764,7 +764,7 @@ size	min_max	rv32i	rustc-llvm-O3	72
 size	min_max_wide	rv32i	magnetite	208
 size	min_max_wide	rv32i	rustc-llvm-O0	660
 size	min_max_wide	rv32i	rustc-llvm-O3	188
-size	mul_const	rv32i	magnetite	1492
+size	mul_const	rv32i	magnetite	1576
 size	mul_const	rv32i	rustc-llvm-O0	1476
 size	mul_const	rv32i	rustc-llvm-O3	1052
 size	mut_ref_local	rv32i	magnetite	24
@@ -848,7 +848,7 @@ size	saturating	rv32i	rustc-llvm-O3	48
 size	saturating_signed	rv32i	magnetite	576
 size	saturating_signed	rv32i	rustc-llvm-O0	1068
 size	saturating_signed	rv32i	rustc-llvm-O3	284
-size	signed_div	rv32i	magnetite	324
+size	signed_div	rv32i	magnetite	304
 size	signed_div	rv32i	rustc-llvm-O0	704
 size	signed_div	rv32i	rustc-llvm-O3	572
 size	size_of_val	rv32i	magnetite	120
@@ -890,7 +890,7 @@ size	static_table	rv32i	rustc-llvm-O3	28
 size	str_len	rv32i	magnetite	96
 size	str_len	rv32i	rustc-llvm-O0	124
 size	str_len	rv32i	rustc-llvm-O3	12
-size	struct_by_value	rv32i	magnetite	96
+size	struct_by_value	rv32i	magnetite	28
 size	struct_by_value	rv32i	rustc-llvm-O0	132
 size	struct_by_value	rv32i	rustc-llvm-O3	16
 size	struct_local	rv32i	magnetite	28

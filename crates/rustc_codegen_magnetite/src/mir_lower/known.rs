@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
+use super::helper::{self, Helper};
 use super::inline;
 use magnetite_ir_v2::{
     eval_binop_v2, eval_cast_v2, BinOpV2, BlockV2, CastOp, FunctionV2, InstrV2, IntTy, TermV2,
@@ -774,10 +775,12 @@ fn small(ty: IntTy, val: u64) -> bool {
     val < REACH || val > ty.mask() - REACH
 }
 
-/// Makes each branch of `f` that can only go one way a jump, and each value that can only
-/// be one constant that constant. Returns whether anything changed; what the change left
-/// unread, and the blocks it left unreachable, are still there.
-pub(super) fn settle(f: &mut FunctionV2) -> bool {
+/// Makes each branch of `f` that can only go one way a jump, each value that can only be
+/// one constant that constant, and each call of one of `helpers`, which says what the
+/// function of each index is, that a constant argument settles the arithmetic it stands
+/// for. Returns whether anything changed; what the change left unread, and the blocks it
+/// left unreachable, are still there.
+pub(super) fn settle(f: &mut FunctionV2, helpers: &[Option<Helper>]) -> bool {
     let Some(known) = entries(f) else {
         return false;
     };
@@ -818,6 +821,19 @@ pub(super) fn settle(f: &mut FunctionV2) -> bool {
         let map = |value: u32| stands_in.get(&value).copied().unwrap_or(value);
         let block = &mut f.blocks[b];
         for instr in &block.instrs {
+            if let InstrV2::Call { dst, callee, args } = instr {
+                let helper = helpers.get(*callee as usize).copied().flatten();
+                let consts: Vec<_> = args.iter().map(|a| seen.ranges[a].single()).collect();
+                let args: Vec<u32> = args.iter().map(|&arg| map(arg)).collect();
+                let placed = helper.and_then(|helper| {
+                    helper::in_place(&mut f.value_types, helper, *dst, &args, &consts)
+                });
+                if let Some(placed) = placed {
+                    changed = true;
+                    instrs.extend(placed);
+                    continue;
+                }
+            }
             let pinned = match instr {
                 InstrV2::Copy { dst, .. }
                 | InstrV2::Cast { dst, .. }
@@ -968,7 +984,7 @@ mod tests {
         let mut after = before.clone();
         let f = &mut after.functions[0];
         for _ in 0..4 {
-            if !settle(f) {
+            if !settle(f, &[]) {
                 break;
             }
             prune::drop_unread(f);

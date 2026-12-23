@@ -64,6 +64,21 @@ fn ty_name(ty: IntTy) -> &'static str {
     }
 }
 
+/// The family and type of the arithmetic helper that `name` is the name of.
+pub fn named(name: &[u8]) -> Option<(ArithKind, IntTy)> {
+    let name = std::str::from_utf8(name).ok()?;
+    let (operation, ty) = name.strip_prefix("magnetite.internal.")?.split_once('.')?;
+    let kind = match operation {
+        "mul" => ArithKind::Mul,
+        "mulo" => ArithKind::MulOverflow,
+        "udiv" => ArithKind::UDiv,
+        "urem" => ArithKind::URem,
+        _ => return None,
+    };
+    let tys = [IntTy::U8, IntTy::U16, IntTy::U32, IntTy::U64];
+    Some((kind, tys.into_iter().find(|t| ty_name(*t) == ty)?))
+}
+
 /// SSA value allocator for one generated helper function.
 struct Builder {
     ty: IntTy,
@@ -1022,8 +1037,18 @@ mod tests {
             IntTy::I64 => (a.wrapping_div(b), a.wrapping_rem(b)),
             _ => panic!("expected signed IntTy"),
         };
-        assert_eq!(q, (exp_q as u64) & mask, "SDiv/{a} / {b} @ {}", ty.bit_width());
-        assert_eq!(r, (exp_r as u64) & mask, "SRem/{a} % {b} @ {}", ty.bit_width());
+        assert_eq!(
+            q,
+            (exp_q as u64) & mask,
+            "SDiv/{a} / {b} @ {}",
+            ty.bit_width()
+        );
+        assert_eq!(
+            r,
+            (exp_r as u64) & mask,
+            "SRem/{a} % {b} @ {}",
+            ty.bit_width()
+        );
     }
 
     fn copy_module(width: MemWidth, overlapping: bool) -> ModuleV2 {

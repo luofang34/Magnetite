@@ -424,12 +424,14 @@ pub(super) enum Policy {
     Always,
 }
 
-/// Replaces calls by the bodies they call, by `policy`, and joins the blocks of every
-/// function. Returns which functions nothing calls any more, other than those `kept`.
+/// Replaces calls of the functions marked in `may` by the bodies they call, by `policy`,
+/// and joins the blocks of every function. Returns which functions nothing calls any
+/// more, other than those `kept`.
 pub(super) fn inline_calls(
     functions: &mut [FunctionV2],
     stack: &mut [StackInfo],
     kept: &[bool],
+    may: &[bool],
     policy: Policy,
 ) -> Vec<bool> {
     let (order, circular) = bottom_up(functions);
@@ -455,7 +457,7 @@ pub(super) fn inline_calls(
             // that starts its own stack is not for another function to run on.
             let fits_stack =
                 |t: &usize| stack[*t].root.is_none() || takes_sp(&functions[*t], &stack[*t]);
-            let body = target.filter(|t| *t != index && !circular[*t] && fits_stack(t));
+            let body = target.filter(|t| may[*t] && *t != index && !circular[*t] && fits_stack(t));
             let body = body
                 .map(|t| (t, &functions[t]))
                 .filter(|(t, body)| match policy {
@@ -660,7 +662,8 @@ mod tests {
             let mut after = before.clone();
             let kept = [true, true, true, true, false, false];
             let mut stack = vec![StackInfo::default(); kept.len()];
-            let dropped = inline_calls(&mut after.functions, &mut stack, &kept, policy);
+            let may = vec![true; kept.len()];
+            let dropped = inline_calls(&mut after.functions, &mut stack, &kept, &may, policy);
             assert!(validate_v2_module(&after));
             assert_eq!(dropped, [false, false, false, false, true, true]);
             // The loops stay calls, unless asked for: they are neither small and
@@ -734,7 +737,13 @@ mod tests {
         let before = module.clone();
         let mut stack = vec![StackInfo::default(); 2];
         let kept = [true, false];
-        let dropped = inline_calls(&mut module.functions, &mut stack, &kept, Policy::Always);
+        let dropped = inline_calls(
+            &mut module.functions,
+            &mut stack,
+            &kept,
+            &vec![true; kept.len()],
+            Policy::Always,
+        );
         assert!(validate_v2_module(&module));
         assert_eq!(dropped, [false, true]);
         assert_eq!(callees(&module.functions[0]).collect::<Vec<_>>(), [0]);
