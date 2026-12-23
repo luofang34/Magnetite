@@ -9,13 +9,14 @@
 //!   magnetite-bench --e2e      print what each probe costs under Magnetite and under rustc's LLVM
 //!   magnetite-bench --e2e S    the same, for the probes whose name contains S
 //!   magnetite-bench --profile S print the instructions each probe named like S executes, by function
+//!   magnetite-bench --hot S     print the straight runs of code each such probe spends the most in
 //!   magnetite-bench --bless    rewrite `artifacts/v2_bench_gap.tsv`, `v2_rust_parity.tsv` and `v2_rust_e2e.tsv`
 //!   magnetite-bench --emit DIR write every backend's code as `DIR/<kernel>.<target>.<backend>.s`
 
 use std::path::Path;
 use std::process::Command;
 
-use magnetite_bench::e2e::{measure_e2e, profile_probes, RUSTC_LLVM};
+use magnetite_bench::e2e::{hot_blocks, measure_e2e, profile_probes, RUSTC_LLVM};
 use magnetite_bench::kernels::{lower_kernel, CORPUS};
 use magnetite_bench::measure::{
     build_all, geomean_ratio, measure_kernel, render_rows, Row, TimeRow,
@@ -112,9 +113,12 @@ fn main() {
         let _ = std::fs::remove_dir_all(&work);
         return;
     }
-    if mode.as_deref() == Some("--profile") {
+    if let Some("--profile" | "--hot") = mode.as_deref() {
         let filter = std::env::args().nth(2).unwrap_or_default();
-        let result = profile_probes(&work.join("profile"), &filter);
+        let result = match mode.as_deref() {
+            Some("--hot") => hot_blocks(&work.join("hot"), &filter),
+            _ => profile_probes(&work.join("profile"), &filter),
+        };
         let _ = std::fs::remove_dir_all(&work);
         match result {
             Ok(table) => print!("{table}"),

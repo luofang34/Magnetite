@@ -10,13 +10,18 @@
 //!   aggregate result of at most 64 bits is packed into the one value a `MiniIR v2` function
 //!   returns; a wider one is stored at an address the caller passes (`RetAbi`).
 //! - References and raw pointers, as `IntTy::U32` byte offsets in `MiniIR v2` linear memory
-//!   (followed by the length for a slice or `str`). What they point to is loaded and stored
-//!   at rustc's layout of its type (`*ptr`, `*ptr = v`, fields, `ptr::read`, `ptr::write`,
-//!   `ptr.wrapping_add`/`offset`, `mem::swap`).
+//!   (followed by the length for a slice, a `str` or a struct that ends in one). What they
+//!   point to is loaded and stored at rustc's layout of its type (`*ptr`, `*ptr = v`,
+//!   fields, `ptr::read`, `ptr::write`, `ptr.wrapping_add`/`offset`, `mem::swap`).
 //! - Arrays and slices with constant and checked dynamic indexing, and every local whose
 //!   address is taken: they live in a stack frame at the top of linear memory (`mem`), whose
-//!   overflow traps. A value holding an array is passed and returned by address; copies and
-//!   array fills too long to expand are calls to generated loops (`arith_helpers`).
+//!   overflow traps. A value holding an array is passed and returned by address, whether a
+//!   struct, a tuple or an enum holds it; copies and array fills too long to expand are
+//!   calls to generated loops (`arith_helpers`).
+//! - Unions: one whose single field with bytes is all scalars (`MaybeUninit<u32>`) is that
+//!   field; any other is its bytes in memory, like an array.
+//! - Values with drop glue: a MIR `Drop` is a call of the glue rustc generates for the
+//!   type, on the address of the value.
 //! - Wrapping & standard integer ops: `+`, `-`, `&`, `|`, `^`, `<<`, `>>`, `!`, unary `-`,
 //!   comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`, `cmp`), and `as` casts between scalars.
 //! - Multiplication (`wrapping_mul`, `unchecked_mul`, `*`) and division/remainder (`/`, `%`)
@@ -52,7 +57,7 @@
 //!   (`indirect`). A cast from one trait object to another is not supported.
 //! - String literals, promoted constants and statics that cannot change: they are in linear
 //!   memory above the stack, written at each call of a public function that can reach them
-//!   (`data`).
+//!   (`data`). So is a local in memory that is one constant and that nothing writes.
 //! - Any unsupported construct (floats, 128-bit integers, statics that can change, heap
 //!   allocation, unwinding, FFI calls, functions of `core` whose MIR is not shipped, etc.)
 //!   fails compilation cleanly with a descriptive diagnostic rather than silently
@@ -77,6 +82,7 @@ use rustc_middle::mir::{
     UnOp, RETURN_PLACE, START_BLOCK,
 };
 use rustc_middle::ty::adjustment::PointerCoercion;
+use rustc_middle::ty::layout::ValidityRequirement;
 use rustc_middle::ty::{
     self, Instance, InstanceKind, IntTy as RustIntTy, Ty, TyCtxt, TyKind, TypeFoldable,
     UintTy as RustUintTy,
@@ -276,6 +282,17 @@ impl Shape {
         self.leaves().len() as u32
     }
 
+    /// The bytes the scalars of the shape take, if they are all there is to know of a value
+    /// in memory: none of them a `bool`, which has one bit, or under the tag of an enum.
+    fn plain_bytes(&self) -> Option<u64> {
+        match self {
+            Shape::Scalar(info) if info.is_bool => None,
+            Shape::Scalar(info) => Some(u64::from(info.ir_ty.bit_width() / 8)),
+            Shape::Struct(fields) => fields.iter().map(Shape::plain_bytes).sum(),
+            Shape::Enum { .. } => None,
+        }
+    }
+
     /// The scalar that a chain of single-field wrappers holds. Such a wrapper has that
     /// scalar's memory layout, so transmuting it is a cast of the scalar.
     fn transparent_scalar(&self) -> Option<ScalarInfo> {
@@ -314,32 +331,7 @@ fn lower_shape<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<Shape, String> {
             Ok(Shape::Struct(shapes(&mut tys)?))
         }
         TyKind::Adt(def, args) if def.is_enum() => {
-            let mut discrs: Vec<i64> = Vec::new();
-            for (_, d) in def.discriminants(tcx) {
-                let bits = lower_scalar_ty(tcx, d.ty)?.ir_ty.bit_width();
-                discrs.push(if d.ty.is_signed() {
-                    ((d.val as u64) << (64 - bits)) as i64 >> (64 - bits)
-                } else {
-                    i64::try_from(d.val)
-                        .map_err(|_| format!("discriminant of `{ty:?}` exceeds 63 bits"))?
-                });
-            }
-            let lo = discrs.iter().copied().min().unwrap_or(0);
-            let hi = discrs.iter().copied().max().unwrap_or(0);
-            let tag = if lo >= 0 {
-                [IntTy::U8, IntTy::U16, IntTy::U32]
-                    .into_iter()
-                    .find(|t| hi as u64 <= t.mask())
-                    .unwrap_or(IntTy::U64)
-            } else {
-                [IntTy::I8, IntTy::I16, IntTy::I32]
-                    .into_iter()
-                    .find(|t| {
-                        let half = (t.mask() >> 1) as i64;
-                        -half - 1 <= lo && hi <= half
-                    })
-                    .unwrap_or(IntTy::I64)
-            };
+            let (tag, discrs) = enum_tag(tcx, ty)?;
             let mut variants = Vec::new();
             for (variant, &d) in def.variants().iter().zip(&discrs) {
                 let mut tys = variant
@@ -347,18 +339,39 @@ fn lower_shape<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<Shape, String> {
                     .iter()
                     .map(|f| tcx.normalize_erasing_regions(typing_env, f.ty(tcx, *args)));
                 variants.push(VariantShape {
-                    discr: d as u64 & tag.mask(),
+                    discr: d,
                     fields: shapes(&mut tys)?,
                 });
             }
             Ok(Shape::Enum { tag, variants })
+        }
+        // A union with one field that has bytes is that field, as long as the field's
+        // scalars are all of its bytes: a copy of a union is a copy of whatever they hold.
+        TyKind::Adt(def, args) if def.is_union() => {
+            let mut fields = Vec::new();
+            let mut sized = 0;
+            for field in &def.non_enum_variant().fields {
+                let field_ty = tcx.normalize_erasing_regions(typing_env, field.ty(tcx, *args));
+                let size = mem::layout_of(tcx, field_ty)?.size.bytes();
+                if size == 0 {
+                    fields.push(Shape::Struct(Vec::new()));
+                    continue;
+                }
+                let shape = lower_shape(tcx, field_ty)?;
+                sized += 1;
+                if sized > 1 || shape.plain_bytes() != Some(size) {
+                    return Err(unsupported_ty(ty));
+                }
+                fields.push(shape);
+            }
+            Ok(Shape::Struct(fields))
         }
         // A pattern type restricts the values of its base type, not its representation.
         TyKind::Pat(base, _) => lower_shape(tcx, *base),
         // A pointer to a slice or a `str`: the address of its first element, then its
         // length. A pointer to a trait object: the address of the value, then that of its
         // vtable.
-        TyKind::RawPtr(elem_ty, _) | TyKind::Ref(_, elem_ty, _) if has_metadata(*elem_ty) => {
+        TyKind::RawPtr(elem_ty, _) | TyKind::Ref(_, elem_ty, _) if has_metadata(tcx, *elem_ty) => {
             let word = Shape::Scalar(int_scalar_info(IntTy::U32));
             Ok(Shape::Struct(vec![word.clone(), word]))
         }
@@ -366,10 +379,47 @@ fn lower_shape<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<Shape, String> {
     }
 }
 
-/// Whether a pointer to a `ty` is two words: the address, then a length or a vtable.
-fn has_metadata(ty: Ty<'_>) -> bool {
+/// The type that holds the discriminant of enum `ty` in SSA values, and the discriminant of
+/// each of its variants in that type.
+fn enum_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<(IntTy, Vec<u64>), String> {
+    let Some(def) = ty.ty_adt_def().filter(|def| def.is_enum()) else {
+        return Err(format!("discriminant of `{ty}`, which is not an enum"));
+    };
+    let mut discrs: Vec<i64> = Vec::new();
+    for (_, d) in def.discriminants(tcx) {
+        let bits = lower_scalar_ty(tcx, d.ty)?.ir_ty.bit_width();
+        discrs.push(if d.ty.is_signed() {
+            ((d.val as u64) << (64 - bits)) as i64 >> (64 - bits)
+        } else {
+            i64::try_from(d.val).map_err(|_| format!("discriminant of `{ty:?}` exceeds 63 bits"))?
+        });
+    }
+    let lo = discrs.iter().copied().min().unwrap_or(0);
+    let hi = discrs.iter().copied().max().unwrap_or(0);
+    let tag = if lo >= 0 {
+        [IntTy::U8, IntTy::U16, IntTy::U32]
+            .into_iter()
+            .find(|t| hi as u64 <= t.mask())
+            .unwrap_or(IntTy::U64)
+    } else {
+        [IntTy::I8, IntTy::I16, IntTy::I32]
+            .into_iter()
+            .find(|t| {
+                let half = (t.mask() >> 1) as i64;
+                -half - 1 <= lo && hi <= half
+            })
+            .unwrap_or(IntTy::I64)
+    };
+    let discrs = discrs.into_iter().map(|d| d as u64 & tag.mask()).collect();
+    Ok((tag, discrs))
+}
+
+/// Whether a pointer to a `ty` is two words: the address, then the length or the vtable of
+/// what `ty` ends in.
+fn has_metadata<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let tail = tcx.struct_tail_for_codegen(ty, ty::TypingEnv::fully_monomorphized());
     matches!(
-        ty.kind(),
+        tail.kind(),
         TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..)
     )
 }
@@ -1123,10 +1173,10 @@ fn classify_callee<'tcx>(
             let Some(intrinsic) = tcx.intrinsic(intrinsic_id) else {
                 return Err(format!("unsupported intrinsic `{path}`"));
             };
-            let ty::Intrinsic::Rustc(name) = intrinsic.name else {
+            let ty::Intrinsic::Rustc(symbol) = intrinsic.name else {
                 return Err(format!("unsupported intrinsic `{path}`"));
             };
-            let name = name.as_str();
+            let name = symbol.as_str();
             if name == "const_eval_select" {
                 // `const_eval_select(args, at_compile_time, at_run_time)` is a call of the
                 // run-time function. Both function items are zero-sized, so the scalars of
@@ -1138,6 +1188,15 @@ fn classify_callee<'tcx>(
                 return match Instance::try_resolve(tcx, typing_env, rt_id, rt_args) {
                     Ok(Some(rt)) => Ok(Callee::Function(rt)),
                     _ => Err(unresolvable()),
+                };
+            }
+            if let Some(required) = ValidityRequirement::from_rustc_intrinsic(symbol) {
+                // A check of the type alone: nothing where it holds, a panic where not.
+                let ty = typing_env.as_query_input(instance.args.type_at(0));
+                return match tcx.check_validity_requirement((required, ty)) {
+                    Ok(true) => Ok(Callee::Intrinsic("assume".to_string())),
+                    Ok(false) => Ok(Callee::Panic),
+                    Err(_) => Err(format!("unsupported intrinsic `{name}`")),
                 };
             }
             if INLINE_INTRINSICS.contains(&name) {
@@ -1916,6 +1975,12 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             out.push((self.emit_const(instrs, info.ir_ty, bits as u64), *info));
             return Ok(());
         }
+        if ty.is_union() {
+            // Whatever the bytes are, the scalars are where the layout puts them.
+            let size = mem::layout_of(self.tcx, ty)?.size;
+            let bytes = self.value_bytes(val, size).ok_or_else(unreadable)?;
+            return self.leaves_from_bytes(ty, &bytes, instrs, out);
+        }
         let parts = self
             .tcx
             .try_destructure_mir_constant_for_user_output(val, ty)
@@ -2503,6 +2568,20 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     (AggregateKind::Tuple | AggregateKind::Closure(..), Shape::Struct(_))
                     | (AggregateKind::Adt(_, _, _, _, None), Shape::Struct(_))
                     | (AggregateKind::RawPtr(..), _) => Ok(fields),
+                    // A union: the field it is built from, and nothing in the others.
+                    (AggregateKind::Adt(_, _, _, _, Some(active)), Shape::Struct(shapes)) => {
+                        let mut out = Vec::new();
+                        for (i, shape) in shapes.iter().enumerate() {
+                            if i != active.as_usize() {
+                                self.zero_leaves(std::slice::from_ref(shape), instrs, &mut out);
+                            } else if fields.len() == shape.leaf_count() as usize {
+                                out.append(&mut fields);
+                            } else {
+                                return Err(format!("unsupported MIR rvalue `{rv:?}`"));
+                            }
+                        }
+                        Ok(out)
+                    }
                     (AggregateKind::Adt(_, variant, _, _, None), Shape::Enum { tag, variants }) => {
                         let v = variant.as_usize();
                         let tag_val = self.emit_const(instrs, *tag, variants[v].discr);
@@ -2525,7 +2604,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 };
                 let word = int_scalar_info(IntTy::U32);
                 let mut out = vec![(self.emit_addr(instrs, addr), word)];
-                if has_metadata(ty) {
+                if has_metadata(self.tcx, ty) {
                     let len = len.ok_or_else(|| format!("no metadata for `{place:?}`"))?;
                     out.push((len, word));
                 }
@@ -2541,6 +2620,12 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 let word = int_scalar_info(IntTy::U32);
                 let from = self.pointee_ty(op)?;
                 let to = self.mono(*to).builtin_deref(true).ok_or_else(unsupported)?;
+                // What the two end in: the array that becomes a slice, or the type that
+                // becomes a trait object.
+                let typing_env = ty::TypingEnv::fully_monomorphized();
+                let (from, to) = self
+                    .tcx
+                    .struct_lockstep_tails_for_codegen(from, to, typing_env);
                 let mut out = self.eval_operand_leaves(op, env, instrs)?;
                 if let TyKind::Array(_, len) = *from.kind() {
                     let len = len.try_to_target_usize(self.tcx).ok_or_else(unsupported)?;
@@ -2709,8 +2794,13 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     _ => (ty, false),
                 };
                 let layout = mem::layout_of(self.tcx, elem)?;
-                if !layout.is_sized() {
-                    return Err(format!("`{name}` of a `{ty}`"));
+                if !layout.is_sized() && name == "size_of_val" {
+                    // What ends in a slice: as long as the slice makes it.
+                    let [_, (len, _)] = self.eval_operand_leaves(args[0], env, instrs)?[..] else {
+                        return Err(format!("no length for `{:?}`", args[0]));
+                    };
+                    let size = self.unsized_size(instrs, ty, len)?;
+                    return Ok(Some(vec![(size, word)]));
                 }
                 let result = if name == "align_of_val" {
                     self.emit_const(instrs, IntTy::U32, layout.align.bytes())
@@ -3008,6 +3098,12 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             match &stmt.kind {
                 StatementKind::Assign(assign) => {
                     let (place, rv) = assign.as_ref();
+                    let in_frame = self.plan.mem_locals.get(&place.local);
+                    let whole = place.projection.is_empty();
+                    if whole && in_frame.is_some_and(|local| local.in_data.is_some()) {
+                        // The constant it is assigned is where it lives.
+                        continue;
+                    }
                     match self.place_mut(place, &env, &mut instrs)? {
                         // A zero-sized value has nothing to compute.
                         PlaceRef::Leaves { shape, .. } if shape.leaf_count() == 0 => {}
@@ -3025,10 +3121,8 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     variant_index,
                 } => {
                     let enum_ty = self.mono(place.ty(body, tcx).ty);
-                    let Shape::Enum { tag, variants } = lower_shape(tcx, enum_ty)? else {
-                        return Err(format!("unsupported MIR statement `{:?}`", stmt.kind));
-                    };
-                    let discr = variants[variant_index.as_usize()].discr;
+                    let (tag, discrs) = enum_tag(tcx, enum_ty)?;
+                    let discr = discrs[variant_index.as_usize()];
                     match self.place_mut(place, &env, &mut instrs)? {
                         PlaceRef::Leaves { first, .. } => {
                             let tag_val = self.emit_const(&mut instrs, tag, discr);
@@ -3122,9 +3216,26 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 let place_ty = self.mono(place.ty(body, tcx).ty);
                 let typing_env = ty::TypingEnv::fully_monomorphized();
                 if place_ty.needs_drop(tcx, typing_env) {
-                    return Err(format!(
-                        "unsupported MIR Drop terminator for type `{place_ty:?}` with non-trivial drop glue"
-                    ));
+                    // The drop glue takes the address of the value, and what a pointer to
+                    // one holds besides.
+                    let glue = Instance::resolve_drop_glue(tcx, place_ty);
+                    let callee = *self.module.funcs.get(&glue).ok_or_else(|| {
+                        format!("internal error: the drop glue of `{place_ty}` was not collected")
+                    })?;
+                    let PlaceRef::Mem { addr, ty, len } = self.place(place, &env, &mut instrs)?
+                    else {
+                        return Err(format!("internal error: `{place:?}` is not in memory"));
+                    };
+                    let mut args = Vec::new();
+                    if self.module.takes_sp[callee as usize] {
+                        args.push(self.callee_sp(&env, &mut instrs)?);
+                    }
+                    args.push(self.emit_addr(&mut instrs, addr));
+                    if has_metadata(tcx, ty) {
+                        args.push(len.ok_or_else(|| format!("no metadata for `{place:?}`"))?);
+                    }
+                    let dst = self.alloc_val(IntTy::U32);
+                    instrs.push(InstrV2::Call { dst, callee, args });
                 }
                 let (tgt_ir, args) = self.edge(*target, &env, &mut instrs)?;
                 TermV2::Jump {

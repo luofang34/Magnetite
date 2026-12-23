@@ -9,7 +9,8 @@
 use super::indirect::{ConstAllocs, Indirect};
 use super::*;
 use rustc_abi::{Primitive, TagEncoding, VariantIdx, Variants};
-use rustc_middle::mir::visit::{PlaceContext, Visitor};
+use rustc_middle::mir::interpret::AllocId;
+use rustc_middle::mir::visit::{NonMutatingUseContext, PlaceContext, Visitor};
 use rustc_middle::mir::Location;
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout};
 
@@ -55,13 +56,14 @@ fn width_ty(width: MemWidth) -> IntTy {
     }
 }
 
-/// The types of the fields `lower_shape` gives struct-like `ty`, in its order.
+/// The types of the fields `lower_shape` gives struct-like `ty`, in its order; those of a
+/// union, which all start at its first byte.
 fn struct_field_tys<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Vec<Ty<'tcx>> {
     let typing_env = ty::TypingEnv::fully_monomorphized();
     match ty.kind() {
         TyKind::Tuple(fields) => fields.iter().collect(),
         TyKind::Closure(_, args) => args.as_closure().upvar_tys().iter().collect(),
-        TyKind::Adt(def, args) if def.is_struct() => def
+        TyKind::Adt(def, args) if def.is_struct() || def.is_union() => def
             .non_enum_variant()
             .fields
             .iter()
@@ -71,8 +73,8 @@ fn struct_field_tys<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Vec<Ty<'tcx>> {
     }
 }
 
-/// Whether a `ty` crosses a call as the address of its bytes: it holds an array, so it has
-/// no scalars to pass.
+/// Whether a `ty` crosses a call as the address of its bytes: it holds an array, or a union
+/// of more than its scalars, so it has no scalars to pass.
 pub(super) fn passed_in_memory<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     fn storable<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         match *ty.kind() {
@@ -80,9 +82,19 @@ pub(super) fn passed_in_memory<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
             TyKind::Tuple(_) | TyKind::Closure(..) => struct_field_tys(tcx, ty)
                 .into_iter()
                 .all(|f| storable(tcx, f)),
-            TyKind::Adt(def, _) if def.is_struct() => struct_field_tys(tcx, ty)
+            TyKind::Adt(def, _) if def.is_struct() || def.is_union() => struct_field_tys(tcx, ty)
                 .into_iter()
                 .all(|f| storable(tcx, f)),
+            TyKind::Adt(def, args) if def.is_enum() => {
+                let typing_env = ty::TypingEnv::fully_monomorphized();
+                enum_tag(tcx, ty).is_ok()
+                    && def.all_fields().all(|f| {
+                        storable(
+                            tcx,
+                            tcx.normalize_erasing_regions(typing_env, f.ty(tcx, args)),
+                        )
+                    })
+            }
             _ => lower_shape(tcx, ty).is_ok(),
         }
     }
@@ -141,6 +153,9 @@ pub(super) struct MemLocal<'tcx> {
     /// The return place of a function whose result is `RetAbi::Memory`: it lives at the
     /// address the caller passed, not in the frame.
     pub at_ret: bool,
+    /// The allocation and offset of the constant a local is, when that is all it ever is:
+    /// it lives in the static data, not in the frame.
+    pub in_data: Option<(AllocId, u64)>,
 }
 
 /// What is decided about one function before any function is lowered.
@@ -190,6 +205,38 @@ impl<'tcx> Visitor<'tcx> for LocalsIn {
         // Storage markers and debug info mention a local without reading it.
         if !matches!(context, PlaceContext::NonUse(_)) {
             self.0.push(local);
+        }
+    }
+}
+
+/// How the locals of a body are written: which are assigned a constant as a whole, how
+/// often, and which may be written any other way.
+#[derive(Default)]
+struct Writes<'tcx> {
+    constants: HashMap<Local, Vec<mir::ConstOperand<'tcx>>>,
+    other: BTreeSet<Local>,
+}
+
+impl<'tcx> Visitor<'tcx> for Writes<'tcx> {
+    fn visit_assign(&mut self, place: &Place<'tcx>, rv: &Rvalue<'tcx>, location: Location) {
+        match rv {
+            Rvalue::Use(Operand::Constant(c), _) if place.projection.is_empty() => {
+                self.constants.entry(place.local).or_default().push(**c);
+            }
+            _ => self.super_assign(place, rv, location),
+        }
+    }
+
+    fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _: Location) {
+        // A store through a pointer the local holds does not write the local; a raw
+        // pointer to the local may be written through whatever it is declared as.
+        let writes = matches!(
+            context,
+            PlaceContext::MutatingUse(_)
+                | PlaceContext::NonMutatingUse(NonMutatingUseContext::RawBorrow)
+        );
+        if writes && !place.is_indirect() {
+            self.other.insert(place.local);
         }
     }
 }
@@ -346,6 +393,16 @@ impl<'tcx> FramePlan<'tcx> {
                 found: &mut found,
             }
             .visit_terminator(term, Location::START);
+            if let TerminatorKind::Drop { place, .. } = &term.kind {
+                let ty = mono_in(tcx, instance, place.ty(body, tcx).ty);
+                if ty.needs_drop(tcx, ty::TypingEnv::fully_monomorphized()) {
+                    // The drop glue is handed the address of the value.
+                    callees.push(Instance::resolve_drop_glue(tcx, ty));
+                    if !place.is_indirect() {
+                        address_taken.insert(place.local);
+                    }
+                }
+            }
             if let TerminatorKind::Call {
                 func,
                 args,
@@ -409,6 +466,35 @@ impl<'tcx> FramePlan<'tcx> {
             }
         }
 
+        // A local that is one constant, whatever reads it, is that constant in the static
+        // data: nothing is written to make it.
+        let mut writes = Writes::default();
+        for &bb in &live {
+            let data = &body.basic_blocks[bb];
+            for (i, stmt) in data.statements.iter().enumerate() {
+                if !dead.contains(&(bb, i)) {
+                    writes.visit_statement(stmt, Location::START);
+                }
+            }
+            writes.visit_terminator(data.terminator(), Location::START);
+        }
+        let typing_env = ty::TypingEnv::fully_monomorphized();
+        let constant_of = |local: Local| -> Option<(AllocId, u64)> {
+            let [c] = writes.constants.get(&local)?[..] else {
+                return None;
+            };
+            let ty = mono_in(tcx, instance, body.local_decls[local].ty);
+            let fixed = local.as_usize() > body.arg_count
+                && !writes.other.contains(&local)
+                && ty.is_freeze(tcx, typing_env);
+            match mono_in(tcx, instance, c.const_).eval(tcx, typing_env, c.span) {
+                Ok(ConstValue::Indirect { alloc_id, offset }) if fixed => {
+                    Some((alloc_id, offset.bytes()))
+                }
+                _ => None,
+            }
+        };
+
         let mut mem_locals = HashMap::new();
         // The arguments callees find at their stack pointer are at the bottom of the frame.
         let mut frame_size = out_args;
@@ -430,6 +516,7 @@ impl<'tcx> FramePlan<'tcx> {
                     offset: None,
                     ty,
                     at_ret: true,
+                    in_data: None,
                 };
                 mem_locals.insert(local, at_ret);
                 continue;
@@ -441,7 +528,8 @@ impl<'tcx> FramePlan<'tcx> {
             if !layout.is_sized() || align > 8 || size > u64::from(u32::MAX / 2) {
                 continue;
             }
-            let offset = if size == 0 {
+            let in_data = constant_of(local).filter(|_| size > 0);
+            let offset = if size == 0 || in_data.is_some() {
                 None
             } else {
                 let at = frame_size.next_multiple_of(align);
@@ -450,7 +538,13 @@ impl<'tcx> FramePlan<'tcx> {
                 Some(at as u32)
             };
             let at_ret = false;
-            mem_locals.insert(local, MemLocal { offset, ty, at_ret });
+            let in_frame = MemLocal {
+                offset,
+                ty,
+                at_ret,
+                in_data,
+            };
+            mem_locals.insert(local, in_frame);
         }
 
         let mut reserve = |bytes: u64| {
@@ -492,6 +586,38 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
     }
 
     /// `val * factor` at `U32`.
+    /// The bytes of a `ty` that ends in a slice of `len` elements.
+    pub(super) fn unsized_size(
+        &mut self,
+        instrs: &mut Vec<InstrV2>,
+        ty: Ty<'tcx>,
+        len: u32,
+    ) -> Result<u32, String> {
+        match *ty.kind() {
+            TyKind::Slice(elem) => {
+                let stride = layout_of(self.tcx, elem)?.size.bytes();
+                Ok(self.mul_const(instrs, len, stride))
+            }
+            TyKind::Str => Ok(len),
+            TyKind::Adt(..) | TyKind::Tuple(..) => {
+                // Up to its last field, then that field, then the padding its alignment
+                // asks for.
+                let cx = LayoutCx::new(self.tcx, ty::TypingEnv::fully_monomorphized());
+                let layout = layout_of(self.tcx, ty)?;
+                let Some(last) = layout.fields.count().checked_sub(1) else {
+                    return Err(format!("the size of a `{ty}`"));
+                };
+                let tail = self.unsized_size(instrs, layout.field(&cx, last).ty, len)?;
+                let align = layout.align.bytes();
+                let end = layout.fields.offset(last).bytes() + align - 1;
+                let end = self.emit_binary_const(instrs, BinOpV2::Add, IntTy::U32, tail, end);
+                let whole = !(align - 1) & u64::from(u32::MAX);
+                Ok(self.emit_binary_const(instrs, BinOpV2::And, IntTy::U32, end, whole))
+            }
+            _ => Err(format!("the size of a `{ty}`")),
+        }
+    }
+
     pub(super) fn mul_const(&mut self, instrs: &mut Vec<InstrV2>, val: u32, factor: u64) -> u32 {
         if let Some(c) = self.consts[val as usize] {
             return self.emit_const(instrs, IntTy::U32, c.wrapping_mul(factor));
@@ -632,7 +758,6 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 let typing_env = ty::TypingEnv::fully_monomorphized();
                 let cx = LayoutCx::new(tcx, typing_env);
                 let layout = layout_of(tcx, ty)?;
-                let tag_info = int_scalar_info(*tag);
                 let tag_index = out.len();
                 let field_tys = |v: usize| -> Vec<Ty<'tcx>> {
                     def.variant(VariantIdx::from_usize(v))
@@ -652,46 +777,10 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                         });
                     }
                 };
+                let discrs: Vec<u64> = variants.iter().map(|v| v.discr).collect();
+                out.push(self.tag_leaf(ty, *tag, &discrs, base, guards)?);
                 match &layout.variants {
-                    Variants::Multiple {
-                        tag: tag_scalar,
-                        tag_encoding,
-                        tag_field,
-                        ..
-                    } => {
-                        let niche = match tag_encoding {
-                            TagEncoding::Direct => None,
-                            TagEncoding::Niche {
-                                untagged_variant,
-                                niche_variants,
-                                niche_start,
-                            } => {
-                                // The decoding counts variants, so they must be their own
-                                // discriminants.
-                                let counted =
-                                    variants.iter().zip(0u64..).all(|(v, i)| v.discr == i);
-                                let start = u64::try_from(*niche_start).ok().filter(|_| counted);
-                                Some(Niche {
-                                    start: start.ok_or_else(|| unsupported_ty(ty))?,
-                                    first: niche_variants.start.as_u32().into(),
-                                    last: niche_variants.last.as_u32().into(),
-                                    untagged: untagged_variant.as_u32().into(),
-                                })
-                            }
-                        };
-                        // An integer, the `bool` that tells two variants apart, or the
-                        // scalar a niche is in.
-                        let signed = niche.is_none()
-                            && matches!(tag_scalar.primitive(), Primitive::Int(_, true));
-                        let width = mem_width(tag_scalar.size(&tcx).bytes())?;
-                        let at = base + layout.fields.offset(tag_field.as_usize()).bytes() as u32;
-                        out.push(MemLeaf {
-                            slot: Some((at, width, signed)),
-                            fixed: 0,
-                            niche,
-                            info: tag_info,
-                            guards: guards.clone(),
-                        });
+                    Variants::Multiple { .. } => {
                         let with_data = variants
                             .iter()
                             .filter(|v| v.fields.iter().any(|f| f.leaf_count() > 0))
@@ -714,13 +803,6 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     }
                     Variants::Single { index } => {
                         let only = index.as_usize();
-                        out.push(MemLeaf {
-                            slot: None,
-                            fixed: variants.get(only).map_or(0, |v| v.discr),
-                            niche: None,
-                            info: tag_info,
-                            guards: Vec::new(),
-                        });
                         for (v, variant) in variants.iter().enumerate() {
                             if v != only {
                                 absent(&variant.fields, out);
@@ -735,7 +817,6 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                         }
                     }
                     Variants::Empty => {
-                        absent(&[Shape::Scalar(tag_info)], out);
                         for variant in variants {
                             absent(&variant.fields, out);
                         }
@@ -744,6 +825,72 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             }
         }
         Ok(())
+    }
+
+    /// Where the tag of enum `ty` at offset `base`, which is held as a `tag` and is
+    /// `discrs[v]` for variant `v`, sits in memory.
+    fn tag_leaf(
+        &self,
+        ty: Ty<'tcx>,
+        tag: IntTy,
+        discrs: &[u64],
+        base: u32,
+        guards: &[(usize, u64)],
+    ) -> Result<MemLeaf, String> {
+        let tcx = self.tcx;
+        let layout = layout_of(tcx, ty)?;
+        let fixed = |discr: u64| MemLeaf {
+            slot: None,
+            fixed: discr,
+            niche: None,
+            info: int_scalar_info(tag),
+            guards: Vec::new(),
+        };
+        match &layout.variants {
+            Variants::Multiple {
+                tag: tag_scalar,
+                tag_encoding,
+                tag_field,
+                ..
+            } => {
+                let niche = match tag_encoding {
+                    TagEncoding::Direct => None,
+                    TagEncoding::Niche {
+                        untagged_variant,
+                        niche_variants,
+                        niche_start,
+                    } => {
+                        // The decoding counts variants, so they must be their own
+                        // discriminants.
+                        let counted = discrs.iter().zip(0u64..).all(|(d, i)| *d == i);
+                        let start = u64::try_from(*niche_start).ok().filter(|_| counted);
+                        Some(Niche {
+                            start: start.ok_or_else(|| unsupported_ty(ty))?,
+                            first: niche_variants.start.as_u32().into(),
+                            last: niche_variants.last.as_u32().into(),
+                            untagged: untagged_variant.as_u32().into(),
+                        })
+                    }
+                };
+                // An integer, the `bool` that tells two variants apart, or the scalar a
+                // niche is in.
+                let signed =
+                    niche.is_none() && matches!(tag_scalar.primitive(), Primitive::Int(_, true));
+                let width = mem_width(tag_scalar.size(&tcx).bytes())?;
+                let at = base + layout.fields.offset(tag_field.as_usize()).bytes() as u32;
+                Ok(MemLeaf {
+                    slot: Some((at, width, signed)),
+                    fixed: 0,
+                    niche,
+                    info: int_scalar_info(tag),
+                    guards: guards.to_vec(),
+                })
+            }
+            Variants::Single { index } => {
+                Ok(fixed(discrs.get(index.as_usize()).copied().unwrap_or(0)))
+            }
+            Variants::Empty => Ok(fixed(0)),
+        }
     }
 
     fn leaves_of(&self, ty: Ty<'tcx>) -> Result<Vec<MemLeaf>, String> {
@@ -1017,12 +1164,9 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         addr: MemAddr,
         ty: Ty<'tcx>,
     ) -> Result<(u32, IntTy), String> {
-        if !ty.is_enum() {
-            return Err(format!("discriminant of `{ty}`, which is not an enum"));
-        }
-        let leaves = self.leaves_of(ty)?;
-        let val = self.load_leaf(instrs, addr, &leaves[0], u64::MAX);
-        Ok((val, leaves[0].info.ir_ty))
+        let (tag, discrs) = enum_tag(self.tcx, ty)?;
+        let leaf = self.tag_leaf(ty, tag, &discrs, 0, &[])?;
+        Ok((self.load_leaf(instrs, addr, &leaf, u64::MAX), tag))
     }
 
     /// Store `discr` as the tag of the enum `ty` at `addr`.
@@ -1033,12 +1177,12 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         ty: Ty<'tcx>,
         discr: u64,
     ) -> Result<(), String> {
-        let leaves = self.leaves_of(ty)?;
-        if let Some((offset, width, _)) = leaves[0].slot {
+        let (tag_ty, discrs) = enum_tag(self.tcx, ty)?;
+        let leaf = self.tag_leaf(ty, tag_ty, &discrs, 0, &[])?;
+        if let Some((offset, width, _)) = leaf.slot {
             // `discr` is held at the type of the tag leaf, which may be narrower.
-            let tag_ty = leaves[0].info.ir_ty;
             let spare = 64 - tag_ty.bit_width();
-            let discr = match (leaves[0].niche, tag_ty.is_signed()) {
+            let discr = match (leaf.niche, tag_ty.is_signed()) {
                 // The fields of the untagged variant say that it is the one.
                 (Some(niche), _) if discr == niche.untagged => return Ok(()),
                 (Some(niche), _) => niche.start.wrapping_add(discr - niche.first),
@@ -1310,20 +1454,56 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         let val = konst
             .eval(self.tcx, ty::TypingEnv::fully_monomorphized(), c.span)
             .map_err(|_| unreadable())?;
+        self.value_bytes(val, size).ok_or_else(unreadable)
+    }
+
+    /// The `size` bytes of constant `val`, which holds no pointer.
+    pub(super) fn value_bytes(
+        &mut self,
+        val: ConstValue,
+        size: rustc_abi::Size,
+    ) -> Option<Vec<u8>> {
         match val {
-            ConstValue::ZeroSized => Ok(Vec::new()),
+            ConstValue::ZeroSized => Some(Vec::new()),
             ConstValue::Scalar(scalar) => {
-                let int = scalar.try_to_scalar_int().map_err(|_| unreadable())?;
-                if int.size() != size {
-                    return Err(unreadable());
-                }
-                Ok(int.to_bits(size).to_le_bytes()[..size.bytes() as usize].to_vec())
+                let int = scalar
+                    .try_to_scalar_int()
+                    .ok()
+                    .filter(|int| int.size() == size)?;
+                Some(int.to_bits(size).to_le_bytes()[..size.bytes() as usize].to_vec())
             }
-            ConstValue::Indirect { alloc_id, offset } => {
-                self.static_bytes(alloc_id, offset.bytes(), size.bytes())
-            }
-            _ => Err(unreadable()),
+            ConstValue::Indirect { alloc_id, offset } => self
+                .static_bytes(alloc_id, offset.bytes(), size.bytes())
+                .ok(),
+            _ => None,
         }
+    }
+
+    /// Append the leaves of the `ty` that `bytes` are, each a scalar in a place of its own.
+    pub(super) fn leaves_from_bytes(
+        &mut self,
+        ty: Ty<'tcx>,
+        bytes: &[u8],
+        instrs: &mut Vec<InstrV2>,
+        out: &mut Vec<(u32, ScalarInfo)>,
+    ) -> Result<(), String> {
+        for leaf in self.leaves_of(ty)? {
+            let plain = leaf
+                .slot
+                .filter(|_| leaf.niche.is_none() && leaf.guards.is_empty());
+            let held = plain.and_then(|(offset, width, _)| {
+                let at = offset as usize;
+                bytes.get(at..at + width.bytes() as usize)
+            });
+            let Some(held) = held else {
+                return Err(format!("a constant `{ty}` is not its scalars"));
+            };
+            let mut le = [0u8; 8];
+            le[..held.len()].copy_from_slice(held);
+            let val = u64::from_le_bytes(le);
+            out.push((self.emit_const(instrs, leaf.info.ir_ty, val), leaf.info));
+        }
+        Ok(())
     }
 
     /// Assign operand `op` to the `ty` at `addr`.
@@ -1478,6 +1658,36 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     }
                     Ok(())
                 }
+                // A union: the one field it is built from.
+                AggregateKind::Adt(_, _, _, _, Some(active)) => {
+                    let tys = struct_field_tys(self.tcx, ty);
+                    let (Some(&field_ty), [op]) = (tys.get(active.as_usize()), &ops.raw[..]) else {
+                        return Err(unsupported());
+                    };
+                    self.assign_operand_mem(addr, field_ty, op, env, instrs)
+                }
+                // An enum: the fields of the variant, then the tag, which may be told by
+                // bytes among them.
+                AggregateKind::Adt(_, variant, _, _, None) => {
+                    let TyKind::Adt(def, args) = *ty.kind() else {
+                        return Err(unsupported());
+                    };
+                    let typing_env = ty::TypingEnv::fully_monomorphized();
+                    let cx = LayoutCx::new(self.tcx, typing_env);
+                    let fields = &def.variant(variant).fields;
+                    if fields.len() != ops.len() {
+                        return Err(unsupported());
+                    }
+                    let in_variant = layout.for_variant(&cx, variant);
+                    for (i, (op, field)) in ops.iter().zip(fields).enumerate() {
+                        let field_ty = field.ty(self.tcx, args);
+                        let field_ty = self.tcx.normalize_erasing_regions(typing_env, field_ty);
+                        let at = addr.at(in_variant.fields.offset(i).bytes());
+                        self.assign_operand_mem(at, field_ty, op, env, instrs)?;
+                    }
+                    let (_, discrs) = enum_tag(self.tcx, ty)?;
+                    self.store_tag(instrs, addr, ty, discrs[variant.as_usize()])
+                }
                 _ => Err(unsupported()),
             },
             _ => Err(unsupported()),
@@ -1512,6 +1722,11 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         if local.at_ret {
             let (base, _) = self.read_slot(self.ret_slot, env, instrs)?;
             return Ok(MemAddr { base, offset: 0 });
+        }
+        if let Some((alloc, offset)) = local.in_data {
+            let base = self.static_address(alloc)?;
+            let base = self.emit_const(instrs, IntTy::U32, u64::from(base));
+            return Ok(MemAddr { base, offset: 0 }.at(offset));
         }
         match local.offset {
             // Any aligned address other than null serves a value with no bytes.
