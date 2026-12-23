@@ -33,9 +33,10 @@
 //!   failures) and MIR `Unreachable` lower to `TermV2::Trap`, as does every block that can only
 //!   lead to one (`plan_blocks`); a `#[panic_handler]` is never run.
 //! - Control flow: `if`/`else`, `while`, `loop`, `match` (`SwitchInt`), `break`, `continue`, `return`.
-//! - Calls and recursion (up to RV32I register-argument capacity): every non-generic `fn` of
-//!   the crate, plus each monomorphic instance reachable from them whose MIR is available
-//!   (generic functions, trait methods, `#[inline]` functions of `core`).
+//! - Calls and recursion: every non-generic `fn` of the crate, plus each monomorphic instance
+//!   reachable from them whose MIR is available (generic functions, trait methods,
+//!   `#[inline]` functions of `core`). Arguments beyond the registers' capacity are passed
+//!   in the caller's frame, except to a public function called from outside the module.
 //! - Any unsupported construct (floats, 128-bit integers, statics and pointer constants,
 //!   indirect calls, heap allocation, unwinding, FFI calls, etc.) fails compilation cleanly
 //!   with a descriptive diagnostic rather than silently miscompiling.
@@ -68,6 +69,37 @@ use mem::{FramePlan, MemAddr};
 /// Default linear memory size (bytes) when a crate uses pointer loads/stores and
 /// `MAGNETITE_MEM_SIZE` is not explicitly overridden.
 const DEFAULT_LINEAR_MEM_SIZE: u32 = 4096;
+
+/// Words of parameters a `MiniIR v2` function may take: with linear memory, the RV32I and
+/// AArch64 generators pass its base and seven more words in registers.
+const MAX_PARAM_WORDS: u32 = 7;
+
+/// How many of `leaves`, the scalars of a call's arguments in order, are `MiniIR v2`
+/// parameters after `fixed` earlier ones of one word each. The callee finds the rest 8
+/// bytes apart from its stack pointer up.
+fn param_leaf_count(fixed: u32, leaves: &[IntTy]) -> usize {
+    let mut words = fixed;
+    for (i, ty) in leaves.iter().enumerate() {
+        words += if ty.is_64() { 2 } else { 1 };
+        if words > MAX_PARAM_WORDS {
+            return i;
+        }
+    }
+    leaves.len()
+}
+
+/// The types of the scalars a call passes for arguments of types `args`, in order.
+fn arg_leaf_tys<'tcx>(tcx: TyCtxt<'tcx>, args: impl Iterator<Item = Ty<'tcx>>) -> Vec<IntTy> {
+    let mut tys = Vec::new();
+    for ty in args {
+        if mem::passed_in_memory(tcx, ty) {
+            tys.push(IntTy::U32);
+        } else if let Ok(shape) = lower_shape(tcx, ty) {
+            tys.extend(shape.leaves().iter().map(|leaf| leaf.ir_ty));
+        }
+    }
+    tys
+}
 
 /// Default size (bytes) of the stack above that memory when `MAGNETITE_STACK_SIZE` is not set.
 const DEFAULT_STACK_SIZE: u32 = 16384;
@@ -426,6 +458,8 @@ struct LoweredFn {
     func: FunctionV2,
     param_tys: Vec<IntTy>,
     ret_ty: IntTy,
+    /// Arguments the function finds at its stack pointer instead of in parameters.
+    stack_args: usize,
     uses_linear_mem: bool,
     uses_trap: bool,
 }
@@ -514,8 +548,16 @@ pub fn lower_crate_to_miniir_v2<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate,
         plans.push(plan);
     }
 
-    // A function takes the stack pointer when it has a frame or calls a function that does.
-    let mut takes_sp: Vec<bool> = plans.iter().map(|p| p.frame_size > 0).collect();
+    // A function takes the stack pointer when it has a frame, calls a function that does,
+    // or has more arguments than parameters can carry.
+    let mut takes_sp: Vec<bool> = Vec::with_capacity(plans.len());
+    for (plan, (_, _, instance)) in plans.iter().zip(&fns) {
+        let body = tcx.instance_mir(instance.def);
+        let ty_of = |local: Local| mono_in(tcx, *instance, body.local_decls[local].ty);
+        let args = arg_leaf_tys(tcx, body.args_iter().map(ty_of));
+        let fixed = u32::from(RetAbi::of_ty(tcx, ty_of(RETURN_PLACE)).is_ok_and(|a| a.takes_address()));
+        takes_sp.push(plan.frame_size > 0 || param_leaf_count(fixed, &args) < args.len());
+    }
     loop {
         let mut changed = false;
         for (idx, plan) in plans.iter().enumerate() {
@@ -528,13 +570,15 @@ pub fn lower_crate_to_miniir_v2<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate,
             break;
         }
     }
-    // The crate's own functions keep their signatures and indices: one that takes the stack
-    // pointer is lowered under another name, and a wrapper passing the top of the stack
-    // takes its place.
+    // The functions other crates can name keep their signatures and indices: one that takes
+    // the stack pointer is lowered under another name, and a wrapper passing the top of the
+    // stack takes its place.
+    let visible = tcx.effective_visibilities(());
     let mut plan_of: Vec<usize> = (0..fns.len()).collect();
     let mut wrapped: Vec<Option<u32>> = vec![None; fns.len()];
     for idx in 0..own_fns {
-        if takes_sp[idx] {
+        let exported = fns[idx].2.def_id().as_local().is_some_and(|id| visible.is_reachable(id));
+        if takes_sp[idx] && exported {
             let (name, shown, instance) = fns[idx].clone();
             let inner = fns.len() as u32;
             fns.push((format!("{name}.stack"), shown, instance));
@@ -589,6 +633,13 @@ pub fn lower_crate_to_miniir_v2<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate,
     for idx in 0..own_fns {
         if let Some(inner) = wrapped[idx] {
             let inner_fn = lowered[inner as usize].as_ref().expect("lowered above");
+            if inner_fn.stack_args > 0 {
+                return Err(format!(
+                    "public function `{}` takes more argument words than the {MAX_PARAM_WORDS} \
+                     a call from outside the module can pass",
+                    fns[idx].1
+                ));
+            }
             lowered[idx] = Some(stack_wrapper(&fns[idx].0, inner, inner_fn, stack_top));
         }
     }
@@ -688,6 +739,7 @@ fn stack_wrapper(name: &str, inner: u32, inner_fn: &LoweredFn, stack_top: u32) -
         },
         param_tys,
         ret_ty: inner_fn.ret_ty,
+        stack_args: 0,
         uses_linear_mem: true,
         uses_trap: false,
     }
@@ -868,6 +920,7 @@ fn recognize_core_call<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Option<Recogni
 /// The non-cleanup blocks reachable from the start block, breadth first, taking no edge out
 /// of a block in `stop`.
 fn collect_reachable_blocks<'tcx>(
+    tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     stop: &BTreeSet<BasicBlock>,
 ) -> Vec<BasicBlock> {
@@ -881,9 +934,7 @@ fn collect_reachable_blocks<'tcx>(
         if stop.contains(&bb) {
             continue;
         }
-        let bb_data = &body.basic_blocks[bb];
-        let term = bb_data.terminator();
-        for succ in non_cleanup_successors(body, term) {
+        for succ in non_cleanup_successors(tcx, body, bb) {
             if visited.insert(succ) {
                 queue.push_back(succ);
             }
@@ -892,11 +943,42 @@ fn collect_reachable_blocks<'tcx>(
     order
 }
 
+/// The successor a `SwitchInt` on a runtime check always takes: whether the check is on is
+/// a constant of the compilation session.
+fn runtime_check_target<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, bb: BasicBlock) -> Option<BasicBlock> {
+    let data = &body.basic_blocks[bb];
+    let TerminatorKind::SwitchInt { discr, targets } = &data.terminator().kind else {
+        return None;
+    };
+    let check = match discr {
+        Operand::RuntimeChecks(check) => *check,
+        Operand::Copy(place) | Operand::Move(place) => {
+            let local = place.as_local()?;
+            // The block's last assignment to the local decides what it holds.
+            let assigned = data.statements.iter().rev().find_map(|stmt| match &stmt.kind {
+                StatementKind::Assign(assign) if assign.0.local == local => Some(assign.as_ref()),
+                _ => None,
+            })?;
+            match assigned {
+                (to, Rvalue::Use(Operand::RuntimeChecks(check), _)) if to.as_local().is_some() => *check,
+                _ => return None,
+            }
+        }
+        Operand::Constant(_) => return None,
+    };
+    Some(targets.target_for_value(u128::from(check.value(tcx.sess))))
+}
+
 fn non_cleanup_successors<'tcx>(
+    tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
-    term: &mir::Terminator<'tcx>,
+    bb: BasicBlock,
 ) -> Vec<BasicBlock> {
+    let term = body.basic_blocks[bb].terminator();
     let mut succs = Vec::new();
+    if let Some(target) = runtime_check_target(tcx, body, bb) {
+        return vec![target];
+    }
     match &term.kind {
         TerminatorKind::Goto { target, .. } => succs.push(*target),
         TerminatorKind::SwitchInt { targets, .. } => {
@@ -942,7 +1024,7 @@ fn plan_blocks<'tcx>(
     instance: Instance<'tcx>,
     body: &Body<'tcx>,
 ) -> (Vec<BasicBlock>, BTreeSet<BasicBlock>) {
-    let all = collect_reachable_blocks(body, &BTreeSet::new());
+    let all = collect_reachable_blocks(tcx, body, &BTreeSet::new());
     let mut doomed: BTreeSet<BasicBlock> = BTreeSet::new();
     loop {
         let mut changed = false;
@@ -966,7 +1048,7 @@ fn plan_blocks<'tcx>(
                 | TerminatorKind::SwitchInt { .. }
                 | TerminatorKind::Assert { .. }
                 | TerminatorKind::Drop { .. } => {
-                    let succs = non_cleanup_successors(body, term);
+                    let succs = non_cleanup_successors(tcx, body, bb);
                     !succs.is_empty() && succs.iter().all(|s| doomed.contains(s))
                 }
                 _ => false,
@@ -980,7 +1062,7 @@ fn plan_blocks<'tcx>(
             break;
         }
     }
-    (collect_reachable_blocks(body, &doomed), doomed)
+    (collect_reachable_blocks(tcx, body, &doomed), doomed)
 }
 
 /// What the functions of a module know about each other.
@@ -2311,6 +2393,11 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     args,
                 }
             }
+            TerminatorKind::SwitchInt { .. } if runtime_check_target(tcx, body, bb).is_some() => {
+                let always = runtime_check_target(tcx, body, bb).expect("checked by the guard");
+                let (target, args) = self.edge(always, &env, &mut instrs)?;
+                TermV2::Jump { target, args }
+            }
             TerminatorKind::SwitchInt { discr, targets } => {
                 let (discr_val, discr_info) = self.eval_operand(discr, &env, &mut instrs)?;
                 let arms: Vec<(u128, BasicBlock)> = targets.iter().collect();
@@ -2504,17 +2591,24 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                             _ => None,
                         };
                         let mut scratch = 0;
+                        let mut arg_vals: Vec<(u32, ScalarInfo)> = Vec::new();
                         for op in &ops {
                             let ty = self.mono(op.ty(body, tcx));
                             if mem::passed_in_memory(tcx, ty) {
                                 let at = self.operand_addr(op, &mut scratch, &env, &mut instrs)?;
-                                call_args.push(at);
-                                continue;
-                            }
-                            for (v, _) in self.eval_operand_leaves(op, &env, &mut instrs)? {
-                                call_args.push(v);
+                                arg_vals.push((at, int_scalar_info(IntTy::U32)));
+                            } else {
+                                arg_vals.extend(self.eval_operand_leaves(op, &env, &mut instrs)?);
                             }
                         }
+                        let arg_tys: Vec<IntTy> = arg_vals.iter().map(|(_, i)| i.ir_ty).collect();
+                        let in_params = param_leaf_count(call_args.len() as u32, &arg_tys);
+                        if in_params < arg_vals.len() {
+                            // The bottom of this frame is where the callee's stack pointer is.
+                            let out = self.frame_slot(0, &env, &mut instrs)?;
+                            self.store_leaf_slots(&mut instrs, out, &arg_vals[in_params..]);
+                        }
+                        call_args.extend(arg_vals[..in_params].iter().map(|&(v, _)| v));
                         let dst = self.alloc_val(abi.ir_ty());
                         instrs.push(InstrV2::Call {
                             dst,
@@ -2619,14 +2713,25 @@ fn lower_function_mir<'a, 'tcx>(
     if ret_abi.takes_address() {
         param_slots.push(ret_slot);
     }
+    let mut arg_slots: Vec<LocalSlot> = Vec::new();
     for i in 1..=body.arg_count {
         let local = Local::from_usize(i);
         match leaves.get(&local) {
             Some(scalars) => {
-                param_slots.extend(slots_of(LocalSlot { local, leaf: 0 }, scalars.len() as u32));
+                arg_slots.extend(slots_of(LocalSlot { local, leaf: 0 }, scalars.len() as u32));
             }
-            None => param_slots.push(arg_slot(local)),
+            None => arg_slots.push(arg_slot(local)),
         }
+    }
+    let arg_tys: Vec<IntTy> = arg_slots
+        .iter()
+        .map(|s| leaves[&s.local][s.leaf as usize].ir_ty)
+        .collect();
+    // The arguments parameters cannot carry are at the stack pointer.
+    let stack_slots = arg_slots.split_off(param_leaf_count(param_slots.len() as u32, &arg_tys));
+    param_slots.extend(arg_slots);
+    if !stack_slots.is_empty() && !takes_sp {
+        return Err("internal error: arguments on the stack without a stack pointer".into());
     }
     let param_tys: Vec<IntTy> = param_slots
         .iter()
@@ -2635,8 +2740,9 @@ fn lower_function_mir<'a, 'tcx>(
 
     let reachable = &plan.reachable;
     let doomed = &plan.doomed;
-    // A function with a frame starts in a block of its own that checks the frame fits.
-    let first_ir = u32::from(plan.frame_size > 0);
+    // A function with a frame starts in a block of its own that checks the frame fits; so
+    // does one that has arguments to load from the stack.
+    let first_ir = u32::from(plan.frame_size > 0 || !stack_slots.is_empty());
     let mut ctx = FnLowerCtx {
         tcx,
         body,
@@ -2689,9 +2795,8 @@ fn lower_function_mir<'a, 'tcx>(
             if doomed.contains(&bb) {
                 continue;
             }
-            let term = body.basic_blocks[bb].terminator();
             let mut out = BTreeSet::new();
-            for succ in non_cleanup_successors(body, term) {
+            for succ in non_cleanup_successors(tcx, body, bb) {
                 if let Some(s_in) = live_in.get(&succ) {
                     out.extend(s_in.iter().copied());
                 }
@@ -2748,13 +2853,12 @@ fn lower_function_mir<'a, 'tcx>(
             ctx.emit_binary_const(&mut instrs, BinOpV2::Sub, IntTy::U32, sp, u64::from(module.stack_base));
         let frame = u64::from(plan.frame_size);
         let overflow = ctx.emit_binary_const(&mut instrs, BinOpV2::LtU, IntTy::U32, room, frame);
-        let trap = ctx.trap_block();
         // Arguments that live in the frame move there once it is known to fit.
         let mut frame_args = (1..=body.arg_count)
             .map(Local::from_usize)
             .filter(|l| plan.mem_locals.get(l).is_some_and(|m| m.offset.is_some()))
             .peekable();
-        let (next, next_args) = if frame_args.peek().is_none() {
+        let (next, next_args) = if frame_args.peek().is_none() && stack_slots.is_empty() {
             ctx.edge(START_BLOCK, &env, &mut instrs)?
         } else {
             let mut init_ids = Vec::with_capacity(param_slots.len());
@@ -2762,9 +2866,18 @@ fn lower_function_mir<'a, 'tcx>(
                 let info = ctx.slot_info(s)?;
                 init_ids.push(ctx.alloc_val(info.ir_ty));
             }
-            let init_env: HashMap<LocalSlot, u32> =
+            let mut init_env: HashMap<LocalSlot, u32> =
                 param_slots.iter().copied().zip(init_ids.iter().copied()).collect();
             let mut init = Vec::new();
+            if !stack_slots.is_empty() {
+                let base = ctx.read_sp(&init_env, &mut init)?;
+                let infos = stack_slots
+                    .iter()
+                    .map(|&slot| ctx.slot_info(slot))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let loaded = ctx.load_leaf_slots(&mut init, MemAddr { base, offset: 0 }, &infos);
+                init_env.extend(stack_slots.iter().copied().zip(loaded.iter().map(|&(v, _)| v)));
+            }
             for local in frame_args {
                 let in_frame = plan.mem_locals[&local];
                 let addr = ctx.frame_addr(in_frame, &init_env, &mut init)?;
@@ -2791,16 +2904,25 @@ fn lower_function_mir<'a, 'tcx>(
             });
             (idx, ids.clone())
         };
-        blocks.push(BlockV2 {
-            params: ids,
-            instrs,
-            term: TermV2::BrIf {
+        let term = if plan.frame_size == 0 {
+            TermV2::Jump {
+                target: next,
+                args: next_args,
+            }
+        } else {
+            let trap = ctx.trap_block();
+            TermV2::BrIf {
                 cond: overflow,
                 then_target: trap,
                 then_args: Vec::new(),
                 else_target: next,
                 else_args: next_args,
-            },
+            }
+        };
+        blocks.push(BlockV2 {
+            params: ids,
+            instrs,
+            term,
         });
     }
 
@@ -2839,6 +2961,7 @@ fn lower_function_mir<'a, 'tcx>(
         ret_ty: func.ret_ty,
         func,
         param_tys,
+        stack_args: stack_slots.len(),
         uses_linear_mem: ctx.uses_linear_mem,
         uses_trap: ctx.uses_trap,
     })
