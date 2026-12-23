@@ -41,6 +41,9 @@
 //!   The body of a small function, or of one called once, takes the place of the call
 //!   (`inline`), and a function nothing outside the module can see is dropped once
 //!   nothing calls it.
+//! - A local whose address is taken, an argument passed on the stack: bytes of the frame,
+//!   kept in values afterwards where no address that reaches them leaves the function's
+//!   sight (`frame`). Values and block parameters nothing reads are dropped (`prune`).
 //! - Function pointers and trait objects behind `&` and `&mut`, closures among them: a
 //!   pointer to a function or to a vtable holds a number, and a call through one goes to a
 //!   generated function that calls the function of the module the number names
@@ -79,10 +82,11 @@ use rustc_middle::ty::{
 use rustc_target::spec::Arch;
 
 mod data;
+mod frame;
 mod indirect;
 mod inline;
 mod mem;
-mod merge;
+mod prune;
 use data::StaticData;
 use indirect::{CallShape, Candidate, FnNumbers};
 use mem::{FramePlan, MemAddr};
@@ -534,6 +538,7 @@ struct LoweredFn {
     /// Whether it holds the address of static data.
     uses_data: bool,
     uses_linear_mem: bool,
+    stack: frame::StackInfo,
 }
 fn is_compilable_fn<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> bool {
     let def_id = local_def_id.to_def_id();
@@ -781,7 +786,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         let local = fns[idx].2.def_id().as_local();
         local.is_some_and(|id| visible.is_reachable(id))
     };
-    let public: HashSet<String> = (0..fns.len())
+    let public: HashSet<String> = (0..own_fns)
         .filter(|idx| visible_fn(*idx))
         .map(|idx| fns[idx].0.clone())
         .collect();
@@ -816,8 +821,6 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     // the bodies of the public functions that call it first.
     let data_init = (!data.is_empty()).then(|| (fns.len() + helper_functions.len()) as u32);
     let mut moved: Vec<(String, LoweredFn)> = Vec::new();
-    // Each wrapper made here, and the body it calls.
-    let mut wrappers: Vec<(usize, usize)> = Vec::new();
     for idx in 0..own_fns {
         let (inner, stack) = match wrapped[idx] {
             Some(inner) => (inner as usize, Some(stack_top)),
@@ -840,7 +843,6 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
                 let wrapper = entry_wrapper(&fns[idx].0, body_idx as u32, &body, None, data_init);
                 moved.push((name, body));
                 lowered[idx] = Some(wrapper);
-                wrappers.push((idx, body_idx));
                 continue;
             }
             None => continue,
@@ -854,8 +856,13 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
             ));
         }
         let init = data_init.filter(|_| reaches_data[inner]);
-        lowered[idx] = Some(entry_wrapper(&fns[idx].0, inner as u32, inner_fn, stack, init));
-        wrappers.push((idx, inner));
+        lowered[idx] = Some(entry_wrapper(
+            &fns[idx].0,
+            inner as u32,
+            inner_fn,
+            stack,
+            init,
+        ));
     }
 
     let mut functions = Vec::with_capacity(fns.len());
@@ -864,15 +871,30 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     let mut func_ret_types = Vec::with_capacity(fns.len());
     let mut uses_linear_mem = !data.is_empty();
     let named = fns.iter().map(|(name, _, _)| name.clone());
+    let mut stack: Vec<frame::StackInfo> = Vec::with_capacity(fns.len());
     let mut push = |name: String, lowered_fn: LoweredFn| {
         uses_linear_mem |= lowered_fn.uses_linear_mem;
         functions.push(lowered_fn.func);
+        stack.push(lowered_fn.stack);
         func_names.push(name);
         func_param_types.push(lowered_fn.param_tys);
         func_ret_types.push(lowered_fn.ret_ty);
     };
     for (lowered_fn, name) in lowered.into_iter().zip(named) {
         push(name, lowered_fn.expect("every function lowered"));
+    }
+    // Of the generated functions, those that call through a pointer take the stack
+    // pointer first, for the function they call.
+    let passes_sp = |name: &String| {
+        let kind = name.strip_prefix("magnetite.internal.");
+        kind.is_some_and(|kind| kind.starts_with("call.") || kind.starts_with("method."))
+    };
+    for (helper, name) in helper_functions.iter().zip(&helper_names) {
+        let root = passes_sp(name).then(|| helper.blocks[0].params[0]);
+        stack.push(frame::StackInfo {
+            root,
+            ..Default::default()
+        });
     }
     functions.extend(helper_functions);
     func_names.extend(helper_names);
@@ -884,21 +906,15 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         func_param_types.push(Vec::new());
         func_ret_types.push(init.ret_ty);
         functions.push(init);
+        stack.push(frame::StackInfo::default());
     }
     for (name, body) in moved {
         functions.push(body.func);
+        stack.push(body.stack);
         func_names.push(name);
         func_param_types.push(body.param_tys);
         func_ret_types.push(body.ret_ty);
     }
-
-    merge::fold_wrappers(
-        &wrappers,
-        &mut functions,
-        &mut func_names,
-        &mut func_param_types,
-        &mut func_ret_types,
-    );
 
     // A function seen from outside the module stays, whatever becomes of the calls of it.
     let mut kept: Vec<bool> = func_names
@@ -908,14 +924,17 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     if !kept.contains(&true) {
         kept[0] = true;
     }
-    let dropped = inline::inline_calls(&mut functions, &kept, inline::Policy::Sized);
-    merge::drop_functions(
+    let dropped = inline::inline_calls(&mut functions, &mut stack, &kept, inline::Policy::Sized);
+    inline::drop_functions(
         &dropped,
         &mut functions,
+        &mut stack,
         &mut func_names,
         &mut func_param_types,
         &mut func_ret_types,
     );
+    frame::keep_frames_in_values(&mut functions, &stack);
+    functions.iter_mut().for_each(prune::drop_unread);
     let traps = |f: &FunctionV2| f.blocks.iter().any(|b| matches!(b.term, TermV2::Trap));
     let uses_trap = functions.iter().any(traps);
 
@@ -984,6 +1003,7 @@ fn entry_wrapper(
         });
     }
     let mut args = Vec::new();
+    let mut stack = frame::StackInfo::default();
     if let Some(top) = stack_top {
         let dst = value(IntTy::U32);
         instrs.push(InstrV2::Const {
@@ -992,6 +1012,7 @@ fn entry_wrapper(
             val: u64::from(top),
         });
         args.push(dst);
+        stack.root = Some(dst);
     }
     args.extend(0..n);
     let result = value(inner_fn.ret_ty);
@@ -1018,6 +1039,7 @@ fn entry_wrapper(
         stack_args: 0,
         uses_data: false,
         uses_linear_mem: true,
+        stack,
     }
 }
 
@@ -3830,6 +3852,16 @@ fn lower_function_mir<'a, 'tcx>(
         blocks,
     };
 
+    // The stack pointer is the first parameter, and the frame is below it.
+    let root = takes_sp.then(|| func.blocks[0].params[0]);
+    let below = |offset: u32| offset as i32 - plan.frame_size as i32;
+    let slot = |&(at, size): &(u32, u32)| root.map(|sp| (sp, below(at), below(at + size)));
+    let stack = frame::StackInfo {
+        root,
+        taken: Vec::new(),
+        slots: plan.slots.iter().filter_map(slot).collect(),
+    };
+
     Ok(LoweredFn {
         ret_ty: func.ret_ty,
         func,
@@ -3837,5 +3869,6 @@ fn lower_function_mir<'a, 'tcx>(
         stack_args: stack_slots.len(),
         uses_data: ctx.uses_data,
         uses_linear_mem: ctx.uses_linear_mem,
+        stack,
     })
 }

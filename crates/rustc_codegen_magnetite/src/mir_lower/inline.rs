@@ -13,6 +13,8 @@ use std::collections::HashMap;
 
 use magnetite_ir_v2::{BlockV2, FunctionV2, InstrV2, IntTy, TermV2};
 
+use super::frame::{takes_sp, StackInfo};
+
 /// Instructions up to which a function is small: its body replaces every call of it.
 const SMALL: usize = 24;
 
@@ -139,7 +141,7 @@ fn targets(term: &TermV2) -> Vec<u32> {
 
 /// Joins every block to the only block that jumps to it, and drops the blocks nothing
 /// reaches: the body of a function is then as few blocks as its branches need.
-fn join_blocks(f: &mut FunctionV2) {
+fn join_blocks(f: &mut FunctionV2, info: &mut StackInfo) {
     let count = f.blocks.len();
     // Which blocks the entry reaches, and how many of their ends go to each block.
     let survey = |f: &FunctionV2| {
@@ -181,6 +183,7 @@ fn join_blocks(f: &mut FunctionV2) {
             let instrs = joined.instrs.iter().map(|i| map_instr(i, &map));
             f.blocks[at].instrs.extend(instrs);
             f.blocks[at].term = map_term(&joined.term, &map, &|b| b);
+            info.rename(&map);
         }
     }
     let mut new_index = Vec::with_capacity(count);
@@ -211,10 +214,10 @@ fn goes_back(f: &FunctionV2) -> bool {
 /// of `callee`. Returns the block and the instruction at which what followed the call now
 /// starts, or `None`, with `caller` as it was, where the body cannot go there.
 fn inline_at(
-    caller: &mut FunctionV2,
+    (caller, info): (&mut FunctionV2, &mut StackInfo),
     block: usize,
     at: usize,
-    callee: &FunctionV2,
+    (callee, callee_info): (&FunctionV2, &StackInfo),
 ) -> Option<(usize, usize)> {
     let InstrV2::Call { dst, args, .. } = caller.blocks[block].instrs[at].clone() else {
         return None;
@@ -246,6 +249,7 @@ fn inline_at(
             calling.term = TermV2::Trap;
         }
         caller.value_types.extend(&callee.value_types);
+        info.take_in(callee_info, &map);
         return Some((block, resumes));
     }
 
@@ -259,6 +263,8 @@ fn inline_at(
     if carried.len() > MAX_CARRIED {
         return None;
     }
+    // A call a block ends in, whose result the caller returns, needs no rest of the block.
+    let last = calling.instrs.len() == at + 1 && calling.term == (TermV2::Return { val: dst });
     caller.value_types.extend(&callee.value_types);
     // Every block that takes them as parameters has its own values for them.
     let handed_on = |caller: &mut FunctionV2| -> Vec<u32> {
@@ -271,7 +277,7 @@ fn inline_at(
         (first..first + carried.len() as u32).collect()
     };
     // The blocks of the body follow the calling block, and the rest of it follows them.
-    let inserted = callee.blocks.len() + 1;
+    let inserted = callee.blocks.len() + usize::from(!last);
     let moved = |b: u32| {
         if b as usize > block {
             b + inserted as u32
@@ -304,6 +310,7 @@ fn inline_at(
                 else_target,
                 else_args: with_own(&else_args),
             },
+            TermV2::Return { val } if last => TermV2::Return { val },
             TermV2::Return { val } => TermV2::Jump {
                 target: rest_at,
                 args: with_own(&[val]),
@@ -317,9 +324,6 @@ fn inline_at(
             term,
         });
     }
-    let own = handed_on(caller);
-    let renamed: HashMap<u32, u32> = carried.iter().copied().zip(own.iter().copied()).collect();
-    let map = |v: u32| *renamed.get(&v).unwrap_or(&v);
     let calling = &mut caller.blocks[block];
     let rest = calling.instrs.split_off(at + 1);
     calling.instrs.pop();
@@ -328,11 +332,6 @@ fn inline_at(
         args: carried.iter().copied().chain(args).collect(),
     };
     let term = std::mem::replace(&mut calling.term, entry);
-    blocks.push(BlockV2 {
-        params: own.into_iter().chain([dst]).collect(),
-        instrs: rest.iter().map(|i| map_instr(i, &map)).collect(),
-        term: map_term(&term, &map, &|b| b),
-    });
     // The ends written above name the blocks as they will be numbered; those already
     // there, and the end of the rest, name them as they were.
     for (index, existing) in caller.blocks.iter_mut().enumerate() {
@@ -340,9 +339,18 @@ fn inline_at(
             existing.term = map_term(&existing.term, &|v| v, &moved);
         }
     }
-    let last = blocks.last_mut().expect("the rest of the calling block");
-    last.term = map_term(&last.term, &|v| v, &moved);
+    if !last {
+        let own = handed_on(caller);
+        let renamed: HashMap<u32, u32> = carried.iter().copied().zip(own.iter().copied()).collect();
+        let map = |v: u32| *renamed.get(&v).unwrap_or(&v);
+        blocks.push(BlockV2 {
+            params: own.into_iter().chain([dst]).collect(),
+            instrs: rest.iter().map(|i| map_instr(i, &map)).collect(),
+            term: map_term(&term, &map, &moved),
+        });
+    }
     caller.blocks.splice(block + 1..block + 1, blocks);
+    info.take_in(callee_info, &in_body);
     Some((rest_at as usize, 0))
 }
 
@@ -416,6 +424,7 @@ pub(super) enum Policy {
 /// function. Returns which functions nothing calls any more, other than those `kept`.
 pub(super) fn inline_calls(
     functions: &mut [FunctionV2],
+    stack: &mut [StackInfo],
     kept: &[bool],
     policy: Policy,
 ) -> Vec<bool> {
@@ -425,8 +434,9 @@ pub(super) fn inline_calls(
         callees(f).for_each(|c| call_count[c as usize] += 1);
     }
     for &index in &order {
-        join_blocks(&mut functions[index]);
+        join_blocks(&mut functions[index], &mut stack[index]);
         let mut caller = functions[index].clone();
+        let mut info = stack[index].clone();
         let (mut block, mut at) = (0, 0);
         while block < caller.blocks.len() {
             let Some(instr) = caller.blocks[block].instrs.get(at) else {
@@ -437,8 +447,11 @@ pub(super) fn inline_calls(
                 InstrV2::Call { callee, .. } => Some(*callee as usize),
                 _ => None,
             };
-            // A function earlier in the order has taken its own bodies in already.
-            let body = target.filter(|t| *t != index && !circular[*t]);
+            // A function earlier in the order has taken its own bodies in already. One
+            // that starts its own stack is not for another function to run on.
+            let fits_stack =
+                |t: &usize| stack[*t].root.is_none() || takes_sp(&functions[*t], &stack[*t]);
+            let body = target.filter(|t| *t != index && !circular[*t] && fits_stack(t));
             let body = body
                 .map(|t| (t, &functions[t]))
                 .filter(|(t, body)| match policy {
@@ -450,11 +463,14 @@ pub(super) fn inline_calls(
                     #[cfg(test)]
                     Policy::Always => true,
                 });
-            let resumed = body.and_then(|(_, body)| inline_at(&mut caller, block, at, body));
+            let resumed = body.and_then(|(t, body)| {
+                inline_at((&mut caller, &mut info), block, at, (body, &stack[t]))
+            });
             (block, at) = resumed.unwrap_or((block, at + 1));
         }
-        join_blocks(&mut caller);
+        join_blocks(&mut caller, &mut info);
         functions[index] = caller;
+        stack[index] = info;
     }
     // What is still called, from a function that stays.
     let mut stays = kept.to_vec();
@@ -467,6 +483,42 @@ pub(super) fn inline_calls(
         }
     }
     stays.iter().map(|stays| !stays).collect()
+}
+
+/// Drops the functions marked in `dropped` from the module's functions and from the tables
+/// that run beside them, and renumbers the calls of those that stay.
+pub(super) fn drop_functions(
+    dropped: &[bool],
+    functions: &mut Vec<FunctionV2>,
+    stack: &mut Vec<StackInfo>,
+    names: &mut Vec<String>,
+    param_types: &mut Vec<Vec<IntTy>>,
+    ret_types: &mut Vec<IntTy>,
+) {
+    let mut new_index = Vec::with_capacity(functions.len());
+    let mut kept = 0u32;
+    for &gone in dropped {
+        new_index.push(kept);
+        kept += u32::from(!gone);
+    }
+    fn retain<T>(items: &mut Vec<T>, dropped: &[bool]) {
+        let mut gone = dropped.iter();
+        items.retain(|_| !*gone.next().unwrap());
+    }
+    retain(functions, dropped);
+    retain(stack, dropped);
+    retain(names, dropped);
+    retain(param_types, dropped);
+    retain(ret_types, dropped);
+    for instr in functions
+        .iter_mut()
+        .flat_map(|f| &mut f.blocks)
+        .flat_map(|b| &mut b.instrs)
+    {
+        if let InstrV2::Call { callee, .. } = instr {
+            *callee = new_index[*callee as usize];
+        }
+    }
 }
 
 #[cfg(test)]
@@ -603,7 +655,8 @@ mod tests {
         for policy in [Policy::Sized, Policy::Always] {
             let mut after = before.clone();
             let kept = [true, true, true, true, false, false];
-            let dropped = inline_calls(&mut after.functions, &kept, policy);
+            let mut stack = vec![StackInfo::default(); kept.len()];
+            let dropped = inline_calls(&mut after.functions, &mut stack, &kept, policy);
             assert!(validate_v2_module(&after));
             assert_eq!(dropped, [false, false, false, false, true, true]);
             // The loops stay calls, unless asked for: they are neither small and
@@ -675,7 +728,9 @@ mod tests {
         let mut module = module();
         module.functions = vec![function(1, 10, vec![entry, done, again]), twice()];
         let before = module.clone();
-        let dropped = inline_calls(&mut module.functions, &[true, false], Policy::Always);
+        let mut stack = vec![StackInfo::default(); 2];
+        let kept = [true, false];
+        let dropped = inline_calls(&mut module.functions, &mut stack, &kept, Policy::Always);
         assert!(validate_v2_module(&module));
         assert_eq!(dropped, [false, true]);
         assert_eq!(callees(&module.functions[0]).collect::<Vec<_>>(), [0]);

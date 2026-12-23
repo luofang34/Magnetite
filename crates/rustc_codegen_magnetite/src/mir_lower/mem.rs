@@ -163,6 +163,9 @@ pub(super) struct FramePlan<'tcx> {
     pub scratch: Option<u32>,
     /// Offset of the area callees return aggregates of more than 64 bits into.
     pub ret_area: Option<u32>,
+    /// Offset and size of each run of bytes of the frame that is one thing: a local, the
+    /// arguments callees find at their stack pointer, the scratch bytes, the result area.
+    pub slots: Vec<(u32, u32)>,
 }
 
 /// Bytes of scratch memory a transmute of `from` to `to` may need: none when their scalars
@@ -409,6 +412,10 @@ impl<'tcx> FramePlan<'tcx> {
         let mut mem_locals = HashMap::new();
         // The arguments callees find at their stack pointer are at the bottom of the frame.
         let mut frame_size = out_args;
+        let mut slots: Vec<(u32, u32)> = Vec::new();
+        if out_args > 0 {
+            slots.push((0, out_args as u32));
+        }
         for local in body.local_decls.indices() {
             if !used.contains(&local) {
                 continue;
@@ -439,6 +446,7 @@ impl<'tcx> FramePlan<'tcx> {
             } else {
                 let at = frame_size.next_multiple_of(align);
                 frame_size = at + size;
+                slots.push((at as u32, size as u32));
                 Some(at as u32)
             };
             let at_ret = false;
@@ -449,6 +457,7 @@ impl<'tcx> FramePlan<'tcx> {
             (bytes > 0).then(|| {
                 let at = frame_size.next_multiple_of(8);
                 frame_size = at + bytes;
+                slots.push((at as u32, bytes as u32));
                 at as u32
             })
         };
@@ -466,6 +475,7 @@ impl<'tcx> FramePlan<'tcx> {
             indirect: found,
             scratch,
             ret_area,
+            slots,
         }
     }
 }
