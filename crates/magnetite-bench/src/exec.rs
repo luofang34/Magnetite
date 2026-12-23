@@ -16,6 +16,48 @@ const MEM_BASE: u64 = 0x4000_0000;
 /// Executed-instruction budget: the guard against a miscompiled image that never returns.
 const MAX_INSNS: u64 = 1 << 32;
 
+/// Why a call produced no result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunError {
+    /// Execution reached a jump to itself, the encoding of `TermV2::Trap` on both targets.
+    Trapped,
+    Failed(String),
+}
+
+impl From<String> for RunError {
+    fn from(msg: String) -> Self {
+        RunError::Failed(msg)
+    }
+}
+
+impl From<&str> for RunError {
+    fn from(msg: &str) -> Self {
+        RunError::Failed(msg.to_string())
+    }
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::Trapped => f.write_str("trapped"),
+            RunError::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<RunError> for String {
+    fn from(e: RunError) -> Self {
+        e.to_string()
+    }
+}
+
+#[derive(Default)]
+struct Progress {
+    insns: u64,
+    last_pc: u64,
+    trapped: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunResult {
     pub value: u64,
@@ -60,7 +102,7 @@ pub fn run(
     ret_ty: IntTy,
     args: &[u64],
     init_mem: &[u8],
-) -> Result<RunResult, String> {
+) -> Result<RunResult, RunError> {
     run_counting(
         image,
         func,
@@ -89,7 +131,7 @@ pub fn run_counting(
     args: &[u64],
     init_mem: &[u8],
     counter: Counter,
-) -> Result<RunResult, String> {
+) -> Result<RunResult, RunError> {
     let (arch, mode) = match image.target {
         Target::AArch64 => (Arch::ARM64, Mode::LITTLE_ENDIAN),
         Target::Rv32i => (Arch::RISCV, Mode::RISCV32),
@@ -98,7 +140,7 @@ pub fn run_counting(
         let what = what.to_string();
         move |err| format!("unicorn {what}: {err:?}")
     };
-    let mut uc = Unicorn::new_with_data(arch, mode, 0u64).map_err(e("init"))?;
+    let mut uc = Unicorn::new_with_data(arch, mode, Progress::default()).map_err(e("init"))?;
 
     // Segments of one image may share a page: map the union of their page ranges once.
     let mut ranges: Vec<(u64, u64)> = image
@@ -174,25 +216,33 @@ pub fn run_counting(
         }
     }
 
-    fn count(uc: &mut Unicorn<'_, u64>, insns: u64) {
-        *uc.get_data_mut() += insns;
-        if *uc.get_data() > MAX_INSNS {
+    // `insns` instructions start at `pc`. A single instruction that is its own successor can
+    // never make progress: that is a trap.
+    fn count(uc: &mut Unicorn<'_, Progress>, pc: u64, insns: u64) {
+        let p = uc.get_data_mut();
+        p.trapped = insns == 1 && p.insns > 0 && p.last_pc == pc;
+        p.last_pc = pc;
+        p.insns += insns;
+        if p.trapped || p.insns > MAX_INSNS {
             let _ = uc.emu_stop();
         }
     }
     match counter {
         Counter::Blocks => {
-            uc.add_block_hook(1, 0, |uc, _addr, size| count(uc, u64::from(size) / 4))
+            uc.add_block_hook(1, 0, |uc, addr, size| count(uc, addr, u64::from(size) / 4))
         }
-        Counter::Instructions => uc.add_code_hook(1, 0, |uc, _addr, _size| count(uc, 1)),
+        Counter::Instructions => uc.add_code_hook(1, 0, |uc, addr, _size| count(uc, addr, 1)),
     }
     .map_err(e("hook"))?;
     // No wall-clock timeout: Unicorn's timer misfires when several engines run on
     // different threads, and a time limit would make results depend on machine load.
     uc.emu_start(image.entries[func], RET_PC, 0, 0)
         .map_err(e("run"))?;
-    if *uc.get_data() > MAX_INSNS {
-        return Err(format!("did not return within {MAX_INSNS} instructions"));
+    if uc.get_data().trapped {
+        return Err(RunError::Trapped);
+    }
+    if uc.get_data().insns > MAX_INSNS {
+        return Err(format!("did not return within {MAX_INSNS} instructions").into());
     }
 
     let (pc, sp, value) = match image.target {
@@ -212,10 +262,10 @@ pub fn run_counting(
         }
     };
     if pc != RET_PC {
-        return Err(format!("did not return: stopped at pc=0x{pc:x}"));
+        return Err(format!("did not return: stopped at pc=0x{pc:x}").into());
     }
     if sp != STACK_TOP {
-        return Err(format!("stack pointer not restored: sp=0x{sp:x}"));
+        return Err(format!("stack pointer not restored: sp=0x{sp:x}").into());
     }
     let mem = if has_mem {
         uc.mem_read_as_vec(MEM_BASE, init_mem.len())
@@ -226,6 +276,6 @@ pub fn run_counting(
     Ok(RunResult {
         value: value & ret_ty.mask(),
         mem,
-        insns: *uc.get_data(),
+        insns: uc.get_data().insns,
     })
 }

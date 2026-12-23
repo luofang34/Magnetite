@@ -2,8 +2,10 @@
 //!
 //! Every backend receives the identical `ModuleV2`, and every produced image is executed on
 //! Unicorn with the same inputs: results and final linear memory must equal
-//! `eval_v2_module`, and executed instructions are counted. Nothing here is trusted or
-//! verified; it measures the untrusted optimizer and code generators in `magnetite-v2-opt`.
+//! `eval_v2_module`, and executed instructions are counted. `parity` compares the MIR bridge
+//! itself with rustc's LLVM backend, feature by feature. Nothing here is trusted or verified;
+//! it measures the untrusted optimizer and code generators in `magnetite-v2-opt` and the
+//! untrusted lowering in `rustc_codegen_magnetite`.
 
 pub mod clif;
 pub mod exec;
@@ -12,6 +14,7 @@ pub mod kernels;
 pub mod link;
 pub mod llvm;
 pub mod measure;
+pub mod parity;
 
 use std::path::PathBuf;
 use std::process::Command;

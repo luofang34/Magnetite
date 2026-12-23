@@ -749,6 +749,9 @@ fn emit_binop32(
     if peephole {
         if let AtomSrc::Imm(c) = b_src {
             let ra = ensure_reg(out, a_src, REG_T3, true);
+            // Gate 2 models a 32-bit shift by its unreduced count, which only a register
+            // can hold once the count exceeds 31.
+            let imm_shift = op_ty.bit_width() < 32 || c == c & op_ty.shift_mask();
             match op {
                 BinOpV2::Add if fits_simm12(c) => {
                     out.push(Rv32iInstr::Addi {
@@ -797,7 +800,7 @@ fn emit_binop32(
                     emit_store_atom(out, dst, rd);
                     return;
                 }
-                BinOpV2::Shl => {
+                BinOpV2::Shl if imm_shift => {
                     let sh = (c & op_ty.shift_mask()) as u8;
                     out.push(Rv32iInstr::Slli {
                         rd,
@@ -808,7 +811,7 @@ fn emit_binop32(
                     emit_store_atom(out, dst, rd);
                     return;
                 }
-                BinOpV2::ShrU => {
+                BinOpV2::ShrU if imm_shift => {
                     let sh = (c & op_ty.shift_mask()) as u8;
                     out.push(Rv32iInstr::Srli {
                         rd,
@@ -818,7 +821,7 @@ fn emit_binop32(
                     emit_store_atom(out, dst, rd);
                     return;
                 }
-                BinOpV2::ShrS => {
+                BinOpV2::ShrS if imm_shift => {
                     let sh = (c & op_ty.shift_mask()) as u8;
                     emit_sext32(out, op_ty, REG_T3, ra, true);
                     out.push(Rv32iInstr::Srai {

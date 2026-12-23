@@ -1,9 +1,11 @@
 //! `magnetite-bench`: print the code-size, executed-instruction, and compile-time gap between
-//! Magnetite's `MiniIR v2` backends and Cranelift / LLVM on the kernel corpus.
+//! Magnetite's `MiniIR v2` backends and Cranelift / LLVM on the kernel corpus, and the Rust
+//! features `rustc_codegen_magnetite` compiles correctly out of the probe corpus.
 //!
-//!   magnetite-bench            print the gap summary and compile times
+//!   magnetite-bench            print the gap summary, compile times and parity count
 //!   magnetite-bench --table    print the deterministic measurement table
-//!   magnetite-bench --bless    rewrite `artifacts/v2_bench_gap.tsv`
+//!   magnetite-bench --parity   print the Rust-feature parity table
+//!   magnetite-bench --bless    rewrite `artifacts/v2_bench_gap.tsv` and `artifacts/v2_rust_parity.tsv`
 //!   magnetite-bench --emit DIR write every backend's code as `DIR/<kernel>.<target>.<backend>.s`
 
 use std::path::Path;
@@ -13,6 +15,7 @@ use magnetite_bench::kernels::{lower_kernel, CORPUS};
 use magnetite_bench::measure::{
     build_all, geomean_ratio, measure_kernel, render_rows, Row, TimeRow,
 };
+use magnetite_bench::parity::{measure_parity, render_parity, supported, ParityRow};
 use magnetite_bench::{llvm_tool, repo_root, Target};
 
 /// Disassemble every backend's code for every kernel into `dir`, one function label per
@@ -72,9 +75,21 @@ fn emit_listings(dir: &Path, work: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn parity_or_exit(work: &Path) -> Vec<ParityRow> {
+    measure_parity(&work.join("parity")).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    })
+}
+
 fn main() {
     let mode = std::env::args().nth(1);
     let work = std::env::temp_dir().join(format!("magnetite-bench-{}", std::process::id()));
+    if mode.as_deref() == Some("--parity") {
+        print!("{}", render_parity(&parity_or_exit(&work)));
+        let _ = std::fs::remove_dir_all(&work);
+        return;
+    }
     if mode.as_deref() == Some("--emit") {
         let dir = std::env::args().nth(2).expect("--emit needs a directory");
         let result = emit_listings(Path::new(&dir), &work);
@@ -99,21 +114,35 @@ fn main() {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&work);
     let table = render_rows(&rows);
+    let parity = match mode.as_deref() {
+        None | Some("--bless") => parity_or_exit(&work),
+        _ => Vec::new(),
+    };
+    let _ = std::fs::remove_dir_all(&work);
 
     match mode.as_deref() {
         Some("--table") => print!("{table}"),
         Some("--bless") => {
-            let path = repo_root().join("artifacts/v2_bench_gap.tsv");
-            std::fs::write(&path, &table).expect("write baseline");
-            println!("wrote {}", path.display());
+            for (name, text) in [
+                ("artifacts/v2_bench_gap.tsv", &table),
+                ("artifacts/v2_rust_parity.tsv", &render_parity(&parity)),
+            ] {
+                let path = repo_root().join(name);
+                std::fs::write(&path, text).expect("write baseline");
+                println!("wrote {}", path.display());
+            }
         }
         Some(other) => {
             eprintln!("unknown argument {other}");
             std::process::exit(2);
         }
         None => {
+            let (off, total) = supported(&parity, false);
+            let (on, _) = supported(&parity, true);
+            println!(
+                "Rust feature probes compiled with LLVM's answers: {off}/{total} (overflow checks off), {on}/{total} (on)\n"
+            );
             println!("Magnetite / other, geometric mean over the corpus (1.00 = parity, lower is better)");
             for (target, others) in [
                 (

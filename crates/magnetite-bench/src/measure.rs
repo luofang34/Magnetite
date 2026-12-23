@@ -35,7 +35,8 @@ pub struct Built {
     pub time: CompileTime,
 }
 
-fn magnetite(m: &ModuleV2, target: Target) -> Result<Built, String> {
+/// Magnetite's own image of `m`: optimizer, code generator and both verified gates.
+pub fn magnetite(m: &ModuleV2, target: Target) -> Result<Built, String> {
     let start = Instant::now();
     let (opt, cert) = optimize_v2_module_with_cert(m);
     let (image, validation) = match target {

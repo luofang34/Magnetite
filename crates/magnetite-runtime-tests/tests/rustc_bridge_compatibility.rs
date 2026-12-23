@@ -2255,3 +2255,135 @@ fn rustc_bridge_dump_ir_feeds_magnetite_cli_in_ir_to_verified_boot_image() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+fn compile_inline_rust_with_env(
+    code: &str,
+    opt_level: &str,
+    extra_env: &[(&str, &str)],
+    extra_args: &[&str],
+) -> Result<(magnetite_ir_v2::ModuleV2, CompiledRustFixture), String> {
+    let dylib = backend_dylib_path();
+    let uid = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_dir = std::env::temp_dir().join(format!("magnetite-rustc-inline-{pid}-{uid}"));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let src = tmp_dir.join("lib.rs");
+    let out_obj = tmp_dir.join("out.o");
+    let ir_path = tmp_dir.join("out.mni2");
+    std::fs::write(&src, code).unwrap();
+
+    let mut cmd = Command::new("rustc");
+    cmd.env("MAGNETITE_DUMP_IR", ir_path.to_str().unwrap())
+        .env_remove("MAGNETITE_MEM_SIZE")
+        .env_remove("MAGNETITE_STACK_SIZE");
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.args([
+        &format!("+{NIGHTLY_TOOLCHAIN}"),
+        &format!("--target={RV32I_TARGET}"),
+        "-Z",
+        &format!("codegen-backend={}", dylib.display()),
+        "--crate-type=lib",
+        "--edition=2021",
+        "-C",
+        &format!("opt-level={opt_level}"),
+        "-C",
+        "overflow-checks=off",
+        "-C",
+        "panic=abort",
+        "-o",
+        out_obj.to_str().unwrap(),
+    ])
+    .args(extra_args)
+    .arg(src.to_str().unwrap());
+
+    let out = cmd.output().expect("failed to invoke rustc");
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(stderr);
+    }
+
+    let ir_bytes = std::fs::read(&ir_path).expect("missing dumped .mni2");
+    let decoded = magnetite_ir_v2::decode_module_v2(&ir_bytes).expect("decode dumped .mni2");
+    let code_bytes = std::fs::read(out_obj.with_extension("rv32i.bin")).expect("missing .bin");
+    let manifest_json =
+        std::fs::read_to_string(out_obj.with_extension("manifest.json")).expect("missing manifest");
+    let (mem_size, gate1, gate2, funcs) = parse_manifest(&manifest_json);
+    assert!(gate1, "Gate 1 must pass");
+    assert!(gate2, "Gate 2 must pass");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let fx = CompiledRustFixture {
+        code_bytes,
+        mem_size,
+        feature_flags: decoded.feature_flags,
+        funcs,
+    };
+    Ok((decoded, fx))
+}
+
+fn eval_fn(m: &magnetite_ir_v2::ModuleV2, name: &str, args: &[u64]) -> (u64, Vec<u8>) {
+    let idx = m
+        .functions
+        .iter()
+        .position(|f| f.name == name.as_bytes())
+        .unwrap_or_else(|| panic!("function `{name}` not found in module"));
+    let init_mem = vec![0u8; m.mem_size as usize];
+    let out = magnetite_ir_v2::eval_v2_module(m, idx as u32, args, &init_mem, 50_000)
+        .unwrap_or_else(|e| panic!("eval `{name}` failed: {e:?}"));
+    (out.value, out.mem)
+}
+
+#[test]
+fn rustc_bridge_does_not_hijack_external_crate_methods() {
+    let uid = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_dir = std::env::temp_dir().join(format!("magnetite-rustc-dep-{pid}-{uid}"));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let dep_src = tmp_dir.join("dep.rs");
+    let dep_rlib = tmp_dir.join("libdep.rlib");
+    std::fs::write(
+        &dep_src,
+        r#"#![no_std]
+pub struct Foo(pub u32);
+impl Foo {
+    #[inline]
+    pub fn wrapping_add(a: u32, b: u32) -> u32 {
+        a.wrapping_add(b).wrapping_add(10)
+    }
+}
+"#,
+    )
+    .unwrap();
+    let dep_out = Command::new("rustc")
+        .args([
+            &format!("+{NIGHTLY_TOOLCHAIN}"),
+            &format!("--target={RV32I_TARGET}"),
+            "--crate-name=dep",
+            "--crate-type=rlib",
+            "--edition=2021",
+            "-o",
+            dep_rlib.to_str().unwrap(),
+            dep_src.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile dep rlib");
+    assert!(
+        dep_out.status.success(),
+        "failed to build dep rlib:\n{}",
+        String::from_utf8_lossy(&dep_out.stderr)
+    );
+
+    let caller_src = r#"#![no_std]
+use dep::Foo;
+pub fn call_ext_wrap(a: u32, b: u32) -> u32 {
+    Foo::wrapping_add(a, b)
+}
+"#;
+    let dep_arg = format!("dep={}", dep_rlib.display());
+    let (m, _) =
+        compile_inline_rust_with_env(caller_src, "0", &[], &["--extern", &dep_arg]).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(eval_fn(&m, "call_ext_wrap", &[1, 2]).0, 13);
+}
