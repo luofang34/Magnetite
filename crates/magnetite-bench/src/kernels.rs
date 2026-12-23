@@ -245,10 +245,17 @@ fn backend_dylib() -> &'static Path {
     })
 }
 
-/// Lower `kernels/<file.name>.rs` to `MiniIR v2` with `rustc_codegen_magnetite`.
-pub fn lower_kernel(file: &KernelFile, work_dir: &Path) -> ModuleV2 {
-    let src = repo_root().join(format!("crates/magnetite-bench/kernels/{}.rs", file.name));
-    let ir_path = work_dir.join(format!("{}.mni2", file.name));
+/// Lower one Rust source file to `MiniIR v2` with `rustc_codegen_magnetite`, or return the
+/// compiler's diagnostics.
+pub fn lower_source(
+    src: &Path,
+    mem_size: u32,
+    overflow_checks: bool,
+    work_dir: &Path,
+) -> Result<ModuleV2, String> {
+    let stem = src.file_stem().unwrap().to_string_lossy();
+    let ir_path = work_dir.join(format!("{stem}.mni2"));
+    let _ = std::fs::remove_file(&ir_path);
     let mut cmd = Command::new("rustc");
     cmd.env_remove("RUSTFLAGS")
         .env_remove("RUSTC")
@@ -264,27 +271,38 @@ pub fn lower_kernel(file: &KernelFile, work_dir: &Path) -> ModuleV2 {
             "-C",
             "opt-level=3",
             "-C",
-            "overflow-checks=off",
+            &format!(
+                "overflow-checks={}",
+                if overflow_checks { "on" } else { "off" }
+            ),
             "-C",
             "panic=abort",
             "-o",
         ])
-        .arg(work_dir.join(format!("{}.o", file.name)))
-        .arg(&src);
-    if file.mem_size > 0 {
-        cmd.env("MAGNETITE_MEM_SIZE", file.mem_size.to_string());
+        .arg(work_dir.join(format!("{stem}.o")))
+        .arg(src);
+    if mem_size > 0 {
+        cmd.env("MAGNETITE_MEM_SIZE", mem_size.to_string());
     } else {
         cmd.env_remove("MAGNETITE_MEM_SIZE");
     }
     let out = cmd.output().expect("failed to invoke rustc");
-    assert!(
-        out.status.success(),
-        "rustc_codegen_magnetite failed on kernel {}:\n{}",
-        file.name,
-        String::from_utf8_lossy(&out.stderr)
-    );
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
     let bytes = std::fs::read(&ir_path).expect("missing MAGNETITE_DUMP_IR output");
-    let module = decode_module_v2(&bytes).expect("dumped .mni2 must decode");
+    Ok(decode_module_v2(&bytes).expect("dumped .mni2 must decode"))
+}
+
+/// Lower `kernels/<file.name>.rs` to `MiniIR v2` with `rustc_codegen_magnetite`.
+pub fn lower_kernel(file: &KernelFile, work_dir: &Path) -> ModuleV2 {
+    let src = repo_root().join(format!("crates/magnetite-bench/kernels/{}.rs", file.name));
+    let module = lower_source(&src, file.mem_size, false, work_dir).unwrap_or_else(|e| {
+        panic!(
+            "rustc_codegen_magnetite failed on kernel {}:\n{e}",
+            file.name
+        )
+    });
     assert_eq!(
         module.mem_size, file.mem_size,
         "kernel {} memory size",

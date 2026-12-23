@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Full verification pipeline:
 #   1. Rust workspace tests (unit tests, SpaceWasm/Wasmi, Sail v0.17/rrs-lib, rustc_codegen_magnetite)
-#      and the magnetite-bench gap harness (all backends agree; committed gap table is current)
+#      and the magnetite-bench harness (all backends agree; the MIR bridge agrees with LLVM on the
+#      Rust probes; committed gap and parity tables are current)
 #   2. Committed artifact, manifest, and Lean certificate match fresh CLI output byte-for-byte
 #   3. Extraction drift check, Lean proof build, axiom audit, lean4lean recheck
 set -euo pipefail

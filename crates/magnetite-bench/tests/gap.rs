@@ -188,9 +188,7 @@ fn committed_gap_table_is_current() {
         for l in new.difference(&old) {
             msg.push_str(&format!("  + {l}\n"));
         }
-        msg.push_str(
-            "re-bless with: cargo run --release --manifest-path crates/magnetite-bench/Cargo.toml -- --bless",
-        );
+        msg.push_str("re-bless inside crates/magnetite-bench with: cargo run --release -- --bless");
         panic!("{msg}");
     }
 }
