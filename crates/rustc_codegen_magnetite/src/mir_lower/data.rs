@@ -12,6 +12,8 @@ use magnetite_ir_v2::{BlockV2, FunctionV2, InstrV2, IntTy, MemWidth, TermV2};
 use rustc_middle::mir::interpret::{AllocId, Allocation, GlobalAlloc};
 use rustc_middle::ty::{self, TyCtxt};
 
+use super::indirect::FnNumbers;
+
 /// Stores one block of `init_fn` holds; the validators walk a block as a whole.
 const WORDS_PER_BLOCK: usize = 256;
 
@@ -41,8 +43,9 @@ fn allocation<'tcx>(tcx: TyCtxt<'tcx>, id: AllocId) -> Result<&'tcx Allocation, 
             tcx.eval_static_initializer(def_id)
                 .map_err(|_| format!("could not evaluate static `{}`", tcx.def_path_str(def_id)))?
         }
-        GlobalAlloc::Function { .. } => return Err("a function pointer in static data".into()),
-        GlobalAlloc::VTable(..) => return Err("a vtable in static data".into()),
+        GlobalAlloc::Function { .. } | GlobalAlloc::VTable(..) => {
+            return Err("a function or a vtable read as bytes".into());
+        }
         GlobalAlloc::TypeId { .. } => return Err("a type id in static data".into()),
     };
     let alloc = alloc.inner();
@@ -71,10 +74,12 @@ impl StaticData {
     }
 
     /// `len` bytes of allocation `id` from `offset`, each pointer among them replaced by the
-    /// address of what it points to; and whether there was one.
+    /// address of what it points to, or by the number of the function or vtable it points
+    /// to; and whether there was one.
     pub fn alloc_bytes<'tcx>(
         &mut self,
         tcx: TyCtxt<'tcx>,
+        numbers: &FnNumbers<'tcx>,
         id: AllocId,
         offset: u64,
         len: u64,
@@ -98,7 +103,10 @@ impl StaticData {
             }
             let field = at - start..at - start + 4;
             let addend = u32::from_le_bytes(bytes[field.clone()].try_into().unwrap());
-            let target = self.address(tcx, prov.alloc_id())?;
+            let target = match numbers.number_of(tcx, prov.alloc_id()) {
+                Some(number) => number?,
+                None => self.address(tcx, numbers, prov.alloc_id())?,
+            };
             bytes[field].copy_from_slice(&target.wrapping_add(addend).to_le_bytes());
             pointers = true;
         }
@@ -106,7 +114,12 @@ impl StaticData {
     }
 
     /// The address of allocation `id`, which joins the data with all it points to.
-    pub fn address<'tcx>(&mut self, tcx: TyCtxt<'tcx>, id: AllocId) -> Result<u32, String> {
+    pub fn address<'tcx>(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        numbers: &FnNumbers<'tcx>,
+        id: AllocId,
+    ) -> Result<u32, String> {
         if let Some(&at) = self.placed.get(&id) {
             return Ok(at);
         }
@@ -121,7 +134,7 @@ impl StaticData {
         let at = self.base + start as u32;
         // Before its pointers are followed: allocations may point at each other.
         self.placed.insert(id, at);
-        let (bytes, _) = self.alloc_bytes(tcx, id, 0, len as u64)?;
+        let (bytes, _) = self.alloc_bytes(tcx, numbers, id, 0, len as u64)?;
         self.bytes[start..start + len].copy_from_slice(&bytes);
         Ok(at)
     }

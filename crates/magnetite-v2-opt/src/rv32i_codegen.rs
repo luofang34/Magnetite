@@ -271,6 +271,12 @@ impl Lower<'_> {
     fn address(&mut self, addr: Node) -> (Node, u32) {
         let split = match self.arena.nodes[addr as usize] {
             Sym32::Const(c) if fits_simm12(c) => Some((self.mem_base, c)),
+            // The accesses of a block that are 4 KiB apart or less share the base.
+            Sym32::Const(c) => {
+                let low = ((c << 20) as i32 >> 20) as u32;
+                let page = self.konst(c.wrapping_sub(low));
+                Some((self.op(RvAluOp::Add, self.mem_base, page), low))
+            }
             Sym32::Op {
                 op: RvAluOp::Add,
                 lhs,

@@ -6,6 +6,7 @@
 //! address its caller uses. Memory layouts are rustc's, so sizes and offsets the MIR
 //! computes hold.
 
+use super::indirect::{ConstAllocs, Indirect};
 use super::*;
 use rustc_abi::{Primitive, TagEncoding, VariantIdx, Variants};
 use rustc_middle::mir::visit::{PlaceContext, Visitor};
@@ -155,6 +156,9 @@ pub(super) struct FramePlan<'tcx> {
     pub frame_size: u32,
     /// The functions of the module that live blocks call.
     pub callees: Vec<Instance<'tcx>>,
+    /// The functions and vtables that live blocks take the address of, and their calls
+    /// through pointers.
+    pub indirect: Indirect<'tcx>,
     /// Offset of the bytes a transmute between differently laid out types goes through.
     pub scratch: Option<u32>,
     /// Offset of the area callees return aggregates of more than 64 bits into.
@@ -289,6 +293,7 @@ impl<'tcx> FramePlan<'tcx> {
         let mut used = read;
         let mut address_taken: BTreeSet<Local> = BTreeSet::new();
         let mut callees = Vec::new();
+        let mut found = Indirect::default();
         let mut scratch_size = 0u64;
         let mut ret_leaves = 0u64;
         let mut out_args = 0u64;
@@ -299,7 +304,25 @@ impl<'tcx> FramePlan<'tcx> {
                     continue;
                 }
                 used.extend(stmt_reads_def(stmt).1);
+                ConstAllocs {
+                    tcx,
+                    instance,
+                    found: &mut found,
+                }
+                .visit_statement(stmt, Location::START);
                 if let StatementKind::Assign(assign) = &stmt.kind {
+                    if let Rvalue::Cast(CastKind::PointerCoercion(coercion, _), op, to) = &assign.1
+                    {
+                        let from = mono_in(tcx, instance, op.ty(body, tcx));
+                        let to = mono_in(tcx, instance, *to);
+                        found.taken.extend(indirect::reified(tcx, *coercion, from));
+                        let pointees = from.builtin_deref(true).zip(to.builtin_deref(true));
+                        let vtable =
+                            pointees.and_then(|(from, to)| indirect::vtable_for(tcx, from, to));
+                        if let (PointerCoercion::Unsize, Some((vtable, of))) = (coercion, vtable) {
+                            found.vtable(tcx, vtable, of);
+                        }
+                    }
                     if let Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) = &assign.1 {
                         if !place.is_indirect() {
                             address_taken.insert(place.local);
@@ -314,6 +337,12 @@ impl<'tcx> FramePlan<'tcx> {
             }
             let term = data.terminator();
             used.extend(term_reads_def(term).1);
+            ConstAllocs {
+                tcx,
+                instance,
+                found: &mut found,
+            }
+            .visit_terminator(term, Location::START);
             if let TerminatorKind::Call {
                 func,
                 args,
@@ -323,10 +352,22 @@ impl<'tcx> FramePlan<'tcx> {
             } = &term.kind
             {
                 let func_ty = mono_in(tcx, instance, func.ty(body, tcx));
-                if let Ok(Callee::Function(callee)) =
-                    classify_callee(tcx, func_ty, target.is_none())
+                // Whether the call passes the number of a function, and whether that
+                // comes out of the vtable of the first argument.
+                let (numbered, of_vtable) = match classify_callee(tcx, func_ty, target.is_none()) {
+                    Ok(Callee::Function(callee)) => {
+                        callees.push(callee);
+                        (false, false)
+                    }
+                    Ok(Callee::Pointer) => (true, false),
+                    Ok(Callee::Virtual { of, slot }) => {
+                        found.called.push((of, slot));
+                        (true, true)
+                    }
+                    _ => continue,
+                };
+                found.calls |= numbered;
                 {
-                    callees.push(callee);
                     // A constant passed in memory is written to scratch bytes first.
                     let mut const_args = 0u64;
                     for arg in args {
@@ -342,11 +383,17 @@ impl<'tcx> FramePlan<'tcx> {
                     let fixed = 1 + u32::from(
                         RetAbi::of_ty(tcx, ret_ty).is_ok_and(|abi| abi.takes_address()),
                     );
-                    let tys = arg_leaf_tys(
-                        tcx,
-                        args.iter()
-                            .map(|arg| mono_in(tcx, instance, arg.node.ty(body, tcx))),
-                    );
+                    let arg_tys = args
+                        .iter()
+                        .map(|arg| mono_in(tcx, instance, arg.node.ty(body, tcx)));
+                    let arg_tys = spread_arg_tys(arg_tys.collect(), spreads_last_arg(tcx, func_ty));
+                    let mut tys = arg_leaf_tys(tcx, arg_tys.into_iter());
+                    if of_vtable && tys.len() > 1 {
+                        tys.remove(1);
+                    }
+                    if numbered {
+                        tys.push(IntTy::U32);
+                    }
                     let on_stack = (tys.len() - param_leaf_count(fixed, &tys)) as u64;
                     out_args = out_args.max(8 * on_stack);
                     let ret_ty = mono_in(tcx, instance, destination.ty(body, tcx).ty);
@@ -416,6 +463,7 @@ impl<'tcx> FramePlan<'tcx> {
             mem_locals,
             frame_size: frame_size.next_multiple_of(8) as u32,
             callees,
+            indirect: found,
             scratch,
             ret_area,
         }

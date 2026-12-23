@@ -49,6 +49,10 @@ clamp_signum	off	ok
 clamp_signum	on	ok
 closure	off	ok
 closure	on	ok
+closure_array_arg	off	ok
+closure_array_arg	on	ok
+closure_fn_pointer	off	ok
+closure_fn_pointer	on	ok
 cmp_ordering	off	ok
 cmp_ordering	on	ok
 const_aggregates	off	ok
@@ -57,8 +61,24 @@ div_rem_64	off	ok
 div_rem_64	on	ok
 diverging_local_fn	off	ok
 diverging_local_fn	on	ok
-dyn_trait	off	unsupported: unsupported MIR rvalue `const probe::promoted[0] as &dyn F (PointerCoercion(Unsize, Implicit))` 
-dyn_trait	on	unsupported: unsupported MIR rvalue `const probe::promoted[0] as &dyn F (PointerCoercion(Unsize, Implicit))` 
+dyn_closures	off	ok
+dyn_closures	on	ok
+dyn_in_static	off	ok
+dyn_in_static	on	ok
+dyn_mut_state	off	ok
+dyn_mut_state	on	ok
+dyn_shapes	off	ok
+dyn_shapes	on	ok
+dyn_supertrait	off	ok
+dyn_supertrait	on	ok
+dyn_trait	off	ok
+dyn_trait	on	ok
+dyn_unused_method	off	ok
+dyn_unused_method	on	ok
+dyn_upcast	off	unsupported: unsupported MIR rvalue `copy _5 as &dyn Named (PointerCoercion(Unsize, Implicit))`
+dyn_upcast	on	unsupported: unsupported MIR rvalue `copy _5 as &dyn Named (PointerCoercion(Unsize, Implicit))`
+dyn_wide_results	off	ok
+dyn_wide_results	on	ok
 early_return_match	off	ok
 early_return_match	on	ok
 enum_bool_overlap	off	ok
@@ -75,8 +95,20 @@ explicit_panic	off	ok
 explicit_panic	on	ok
 f32_arith	off	unsupported: unsupported MIR rvalue `move _4 as f32 (IntToFloat)` for a `f32`
 f32_arith	on	unsupported: unsupported MIR rvalue `move _4 as f32 (IntToFloat)` for a `f32`
-fn_pointer	off	unsupported: unsupported MIR rvalue `a as fn(u32) -> u32 (PointerCoercion(ReifyFnPointer(Safe), Implicit))` f
-fn_pointer	on	unsupported: unsupported MIR rvalue `a as fn(u32) -> u32 (PointerCoercion(ReifyFnPointer(Safe), Implicit))` f
+fmt_write	off	unsupported: the address of `core::fmt::num::imp::<impl core::fmt::Display for u32>::fmt`, whose MIR is not a
+fmt_write	on	unsupported: the address of `core::fmt::num::imp::<impl core::fmt::Display for u32>::fmt`, whose MIR is not a
+fn_pointer	off	ok
+fn_pointer	on	ok
+fn_pointer_public	off	ok
+fn_pointer_public	on	ok
+fn_pointer_struct	off	ok
+fn_pointer_struct	on	ok
+fn_pointer_table	off	ok
+fn_pointer_table	on	ok
+fn_pointer_vm	off	ok
+fn_pointer_vm	on	ok
+fn_pointer_wide_args	off	ok
+fn_pointer_wide_args	on	ok
 for_range	off	ok
 for_range	on	ok
 generic_closure_arg	off	ok
@@ -159,6 +191,8 @@ saturating_signed	off	ok
 saturating_signed	on	ok
 signed_div	off	ok
 signed_div	on	ok
+size_of_val	off	ok
+size_of_val	on	ok
 slice_mut_param	off	ok
 slice_mut_param	on	ok
 slice_param	off	ok
