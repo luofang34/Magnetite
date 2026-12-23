@@ -24,6 +24,7 @@ extern crate rustc_span;
 extern crate rustc_target;
 
 mod arith_helpers;
+mod const_arith;
 mod elf;
 mod mir_lower;
 

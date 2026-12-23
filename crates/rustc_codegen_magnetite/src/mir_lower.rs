@@ -21,7 +21,8 @@
 //!   comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`, `cmp`), and `as` casts between scalars.
 //! - Multiplication (`wrapping_mul`, `unchecked_mul`, `*`) and division/remainder (`/`, `%`)
 //!   are lowered to generated `MiniIR v2` helper functions (`arith_helpers`), so they stay inside
-//!   both verified gates.
+//!   both verified gates. By a known factor or divisor of up to 32 bits they are straight-line
+//!   shifts and additions instead (`const_arith`).
 //! - Bit intrinsics as straight-line `MiniIR v2`: rotates, `count_ones`, `leading_zeros`,
 //!   `trailing_zeros`, `swap_bytes`, `reverse_bits`, saturating add/sub, integer `min`/`max`.
 //! - Checked arithmetic (`AddWithOverflow`, `SubWithOverflow`, `MulWithOverflow`) and MIR
@@ -53,6 +54,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::arith_helpers::{unsigned_for, ArithHelpers, ArithKind};
+use crate::const_arith::{self, MulStep};
 use magnetite_ir_v2::{
     validate_v2_module, BinOpV2, BlockV2, CastOp, FunctionV2, InstrV2, IntTy, MemWidth, ModuleV2,
     TermV2, MINI_IR_V2_FEATURE_TRAP, MINI_IR_V2_VERSION,
@@ -149,12 +151,12 @@ fn callee_shape<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<Cal
     })
 }
 
-/// The most shifted copies of a 64-bit factor that stand in for its multiplication by a
-/// known factor: each is two shifts and an addition with carry on a 32-bit target, and past
-/// it the call of the helper is the shorter code by far. A narrower factor is always
-/// multiplied this way, in at most a shift and an addition per two bits of the known one,
-/// which the helper does not match from its second step on.
-const MAX_WIDE_MUL_COPIES: usize = 8;
+/// The most shifts, additions and subtractions that stand in for a 64-bit multiplication
+/// by a known factor: each is three or four instructions on a 32-bit target, and past it
+/// the call of the helper is the shorter code by far. A narrower multiplication by a known
+/// factor is always done this way, in at most a shift and an addition per two bits of the
+/// factor, which the helper does not match from its second step on.
+const MAX_WIDE_MUL_STEPS: u32 = 16;
 
 /// Default size (bytes) of the stack above that memory when `MAGNETITE_STACK_SIZE` is not set.
 const DEFAULT_STACK_SIZE: u32 = 16384;
@@ -1497,7 +1499,15 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         self.emit_cast(instrs, result, unsigned_for(op_ty), op_ty, false)
     }
 
-    /// `val * factor` as shifted copies of `val` added and subtracted, where few are needed.
+    /// `val << by`, which is zero from the width of `ty` on.
+    fn emit_shl_const(&mut self, instrs: &mut Vec<InstrV2>, ty: IntTy, val: u32, by: u32) -> u32 {
+        if by >= ty.bit_width() {
+            return self.emit_const(instrs, ty, 0);
+        }
+        self.emit_binary_const(instrs, BinOpV2::Shl, ty, val, u64::from(by))
+    }
+
+    /// `val * factor` as shifts, additions and subtractions, where few are needed.
     fn emit_mul_const(
         &mut self,
         op_ty: IntTy,
@@ -1506,46 +1516,74 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         instrs: &mut Vec<InstrV2>,
     ) -> Option<u32> {
         let ty = unsigned_for(op_ty);
-        let bits = u64::from(ty.bit_width());
-        // Signed binary digits, lowest first: a run of ones is the copy above it less the
-        // copy at its foot. What is carried past the width is a multiple of `2^width`.
-        let mut copies: Vec<(u64, bool)> = Vec::new();
-        let mut rest = u128::from(factor & ty.mask());
-        for shift in 0..bits {
-            if rest & 1 == 1 {
-                let subtracted = rest & 3 == 3;
-                copies.push((shift, subtracted));
-                rest = if subtracted { rest + 1 } else { rest - 1 };
-            }
-            rest >>= 1;
+        let factor = factor & ty.mask();
+        if factor == 0 {
+            return Some(self.emit_const(instrs, op_ty, 0));
         }
-        if ty.is_64() && copies.len() > MAX_WIDE_MUL_COPIES {
+        let steps = const_arith::mul_chain(factor, ty.bit_width());
+        if ty.is_64() && const_arith::mul_cost(&steps) > MAX_WIDE_MUL_STEPS {
             return None;
         }
-        // An added copy first, so that only a factor without one starts from zero.
-        copies.sort_by_key(|&(_, subtracted)| subtracted);
         let val = self.emit_cast(instrs, val, op_ty, ty, false);
-        let mut sum = None;
-        for (shift, subtracted) in copies {
-            let copy = match shift {
-                0 => val,
-                _ => self.emit_binary_const(instrs, BinOpV2::Shl, ty, val, shift),
-            };
-            sum = Some(match (sum, subtracted) {
-                (None, false) => copy,
-                (None, true) => {
-                    let zero = self.emit_const(instrs, ty, 0);
-                    self.emit_binary(instrs, BinOpV2::Sub, ty, zero, copy)
+        let mut product = val;
+        for step in steps {
+            product = match step {
+                MulStep::Shl(k) => self.emit_shl_const(instrs, ty, product, k),
+                MulStep::AddX => self.emit_binary(instrs, BinOpV2::Add, ty, product, val),
+                MulStep::SubX => self.emit_binary(instrs, BinOpV2::Sub, ty, product, val),
+                MulStep::AddShl(k) => {
+                    let shifted = self.emit_shl_const(instrs, ty, product, k);
+                    self.emit_binary(instrs, BinOpV2::Add, ty, product, shifted)
                 }
-                (Some(sum), false) => self.emit_binary(instrs, BinOpV2::Add, ty, sum, copy),
-                (Some(sum), true) => self.emit_binary(instrs, BinOpV2::Sub, ty, sum, copy),
-            });
+                MulStep::ShlSub(k) => {
+                    let shifted = self.emit_shl_const(instrs, ty, product, k);
+                    self.emit_binary(instrs, BinOpV2::Sub, ty, shifted, product)
+                }
+                MulStep::XSub => self.emit_binary(instrs, BinOpV2::Sub, ty, val, product),
+                MulStep::Neg => {
+                    let zero = self.emit_const(instrs, ty, 0);
+                    self.emit_binary(instrs, BinOpV2::Sub, ty, zero, product)
+                }
+            };
         }
-        let product = match sum {
-            Some(product) => product,
-            None => self.emit_const(instrs, ty, 0),
-        };
         Some(self.emit_cast(instrs, product, ty, op_ty, false))
+    }
+
+    /// `lhs / divisor` or `lhs % divisor` of the unsigned `ty` without a division, where
+    /// `const_arith` has a program for it.
+    fn emit_div_rem_const(
+        &mut self,
+        remainder: bool,
+        ty: IntTy,
+        lhs: u32,
+        divisor: u64,
+        instrs: &mut Vec<InstrV2>,
+    ) -> Option<u32> {
+        if ty.is_64() || divisor == 0 {
+            return None;
+        }
+        let program = const_arith::div_program(divisor as u32, ty.bit_width(), remainder)?;
+        let word = IntTy::U32;
+        let mut values = vec![self.emit_cast(instrs, lhs, ty, word, false)];
+        for op in &program.ops {
+            use const_arith::Op;
+            let mut binary = |this: &mut Self, op, a: usize, b: usize| {
+                this.emit_binary(instrs, op, word, values[a], values[b])
+            };
+            let value = match *op {
+                Op::Add(a, b) => binary(self, BinOpV2::Add, a, b),
+                Op::Sub(a, b) => binary(self, BinOpV2::Sub, a, b),
+                Op::And(a, b) => binary(self, BinOpV2::And, a, b),
+                Op::GeU(a, b) => binary(self, BinOpV2::GeU, a, b),
+                Op::Const(c) => self.emit_const(instrs, word, u64::from(c)),
+                Op::Shl(a, k) => self.emit_shl_const(instrs, word, values[a], k),
+                Op::Shr(a, k) => {
+                    self.emit_binary_const(instrs, BinOpV2::ShrU, word, values[a], u64::from(k))
+                }
+            };
+            values.push(value);
+        }
+        Some(self.emit_cast(instrs, values[program.result], word, ty, false))
     }
 
     /// `lhs / 2^shift` or `lhs % 2^shift`, for a `2^shift` that `op_ty` holds as a positive
@@ -1606,12 +1644,42 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         } else {
             ArithKind::UDiv
         };
+        let known = self.consts[rhs as usize];
         if !op_ty.is_signed() {
-            return self.emit_unsigned_arith(kind, op_ty, lhs, rhs, instrs);
+            let inline =
+                known.and_then(|d| self.emit_div_rem_const(remainder, op_ty, lhs, d, instrs));
+            return match inline {
+                Some(result) => result,
+                None => self.emit_unsigned_arith(kind, op_ty, lhs, rhs, instrs),
+            };
         }
         // `neg_x` is either zero or all-one bits at `op_ty`.
         let top_shift = self.emit_const(instrs, op_ty, op_ty.bit_width() as u64 - 1);
         let neg_lhs = self.emit_binary(instrs, BinOpV2::ShrS, op_ty, lhs, top_shift);
+        if let Some(divisor) = known.filter(|_| !op_ty.is_64()) {
+            // The same on magnitudes, with the sign put back: the quotient is negative
+            // where the signs differ, and the remainder where the dividend is.
+            let unsigned_ty = unsigned_for(op_ty);
+            let negative = divisor >> (op_ty.bit_width() - 1) != 0;
+            let magnitude = match negative {
+                true => divisor.wrapping_neg() & op_ty.mask(),
+                false => divisor,
+            };
+            let abs_lhs = self.emit_binary(instrs, BinOpV2::Xor, op_ty, lhs, neg_lhs);
+            let abs_lhs = self.emit_binary(instrs, BinOpV2::Sub, op_ty, abs_lhs, neg_lhs);
+            let abs_lhs = self.emit_cast(instrs, abs_lhs, op_ty, unsigned_ty, false);
+            let inline =
+                self.emit_div_rem_const(remainder, unsigned_ty, abs_lhs, magnitude, instrs);
+            if let Some(result) = inline {
+                let result = self.emit_cast(instrs, result, unsigned_ty, op_ty, false);
+                let mask = match negative && !remainder {
+                    true => self.emit_binary_const(instrs, BinOpV2::Xor, op_ty, neg_lhs, u64::MAX),
+                    false => neg_lhs,
+                };
+                let flipped = self.emit_binary(instrs, BinOpV2::Xor, op_ty, result, mask);
+                return self.emit_binary(instrs, BinOpV2::Sub, op_ty, flipped, mask);
+            }
+        }
         let neg_rhs = self.emit_binary(instrs, BinOpV2::ShrS, op_ty, rhs, top_shift);
         // `abs(x) = (x ^ neg_x) - neg_x`, including `INT_MIN`.
         let abs_lhs = self.emit_binary(instrs, BinOpV2::Xor, op_ty, lhs, neg_lhs);
@@ -1992,6 +2060,150 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         }
     }
 
+    /// `lhs * rhs` at `op_ty`, and whether the whole product does not fit it.
+    fn emit_mul_overflow(
+        &mut self,
+        op_ty: IntTy,
+        lhs: u32,
+        rhs: u32,
+        instrs: &mut Vec<InstrV2>,
+    ) -> (u32, u32) {
+        let signed = op_ty.is_signed();
+        let bits = op_ty.bit_width();
+        let known = [(lhs, rhs), (rhs, lhs)]
+            .into_iter()
+            .find_map(|(val, factor)| Some((val, self.consts[factor as usize]?)));
+        if let Some((val, factor)) = known {
+            // The product by a known factor fits for a range of the other one.
+            let res = self.emit_mul(op_ty, lhs, rhs, instrs);
+            let (least, most) = const_arith::fitting_factors(bits, signed, factor);
+            let (below, above) = match signed {
+                true => (BinOpV2::LtS, BinOpV2::GtS),
+                false => (BinOpV2::LtU, BinOpV2::GtU),
+            };
+            let below = self.emit_binary_const(instrs, below, op_ty, val, least);
+            let above = self.emit_binary_const(instrs, above, op_ty, val, most);
+            return (
+                res,
+                self.emit_binary(instrs, BinOpV2::Or, IntTy::U32, below, above),
+            );
+        }
+        // Twice the width holds the whole product, which fits the width where narrowing
+        // it and widening it again gives it back.
+        let wide_ty = match (bits, signed) {
+            (8 | 16, false) => Some(IntTy::U32),
+            (8 | 16, true) => Some(IntTy::I32),
+            _ => None,
+        };
+        if let Some(wide_ty) = wide_ty {
+            let product = match signed {
+                true => {
+                    // The helper takes a step per bit of the smaller factor as an unsigned
+                    // value, and a negative one is none: the magnitudes are multiplied.
+                    let mut magnitude = |this: &mut Self, val: u32| {
+                        let val = this.emit_cast(instrs, val, op_ty, wide_ty, true);
+                        let sign = this.emit_binary_const(instrs, BinOpV2::ShrS, wide_ty, val, 31);
+                        let flipped = this.emit_binary(instrs, BinOpV2::Xor, wide_ty, val, sign);
+                        (
+                            this.emit_binary(instrs, BinOpV2::Sub, wide_ty, flipped, sign),
+                            sign,
+                        )
+                    };
+                    let ((lhs, lhs_sign), (rhs, rhs_sign)) =
+                        (magnitude(self, lhs), magnitude(self, rhs));
+                    let product = self.emit_mul(wide_ty, lhs, rhs, instrs);
+                    let sign = self.emit_binary(instrs, BinOpV2::Xor, wide_ty, lhs_sign, rhs_sign);
+                    let flipped = self.emit_binary(instrs, BinOpV2::Xor, wide_ty, product, sign);
+                    self.emit_binary(instrs, BinOpV2::Sub, wide_ty, flipped, sign)
+                }
+                false => {
+                    let lhs = self.emit_cast(instrs, lhs, op_ty, wide_ty, false);
+                    let rhs = self.emit_cast(instrs, rhs, op_ty, wide_ty, false);
+                    self.emit_mul(wide_ty, lhs, rhs, instrs)
+                }
+            };
+            let res = self.emit_cast(instrs, product, wide_ty, op_ty, false);
+            let back = self.emit_cast(instrs, res, op_ty, wide_ty, signed);
+            let ovf = self.emit_binary(instrs, BinOpV2::Ne, wide_ty, product, back);
+            return (res, ovf);
+        }
+        if bits == 32 {
+            return self.emit_mul_overflow_32(op_ty, lhs, rhs, instrs);
+        }
+        // The product divided by one factor is the other, unless it wrapped.
+        let res = self.emit_mul(op_ty, lhs, rhs, instrs);
+        let zero = self.emit_const(instrs, op_ty, 0);
+        let a_is_zero = self.emit_binary(instrs, BinOpV2::Eq, op_ty, lhs, zero);
+        let a_is_nz = self.emit_binary(instrs, BinOpV2::Ne, op_ty, lhs, zero);
+        let a_is_zero_ty = self.emit_cast(instrs, a_is_zero, IntTy::U32, op_ty, false);
+        let safe_a = self.emit_binary(instrs, BinOpV2::Or, op_ty, lhs, a_is_zero_ty);
+        let q = self.emit_div_rem(false, op_ty, res, safe_a, instrs);
+        let q_ne_b = self.emit_binary(instrs, BinOpV2::Ne, op_ty, q, rhs);
+        let div_ovf = self.emit_binary(instrs, BinOpV2::And, IntTy::U32, a_is_nz, q_ne_b);
+        if !signed {
+            return (res, div_ovf);
+        }
+        let neg_one = self.emit_const(instrs, op_ty, op_ty.mask());
+        let int_min = self.emit_const(instrs, op_ty, op_ty.sign_bit());
+        let a_is_neg1 = self.emit_binary(instrs, BinOpV2::Eq, op_ty, lhs, neg_one);
+        let b_is_min = self.emit_binary(instrs, BinOpV2::Eq, op_ty, rhs, int_min);
+        let neg1_min = self.emit_binary(instrs, BinOpV2::And, IntTy::U32, a_is_neg1, b_is_min);
+        (
+            res,
+            self.emit_binary(instrs, BinOpV2::Or, IntTy::U32, neg1_min, div_ovf),
+        )
+    }
+
+    /// `emit_mul_overflow` of 32-bit factors neither of which is known, by the helper that
+    /// follows the product past 32 bits.
+    fn emit_mul_overflow_32(
+        &mut self,
+        op_ty: IntTy,
+        lhs: u32,
+        rhs: u32,
+        instrs: &mut Vec<InstrV2>,
+    ) -> (u32, u32) {
+        let word = IntTy::U32;
+        // A signed product is that of the magnitudes, with the sign put back.
+        let mut magnitude = |this: &mut Self, val: u32| {
+            if !op_ty.is_signed() {
+                return (val, None);
+            }
+            let sign = this.emit_binary_const(instrs, BinOpV2::ShrS, op_ty, val, 31);
+            let flipped = this.emit_binary(instrs, BinOpV2::Xor, op_ty, val, sign);
+            let abs = this.emit_binary(instrs, BinOpV2::Sub, op_ty, flipped, sign);
+            (this.emit_cast(instrs, abs, op_ty, word, false), Some(sign))
+        };
+        let ((lhs, lhs_sign), (rhs, rhs_sign)) = (magnitude(self, lhs), magnitude(self, rhs));
+        let callee = self.helpers.get_or_insert(ArithKind::MulOverflow, 32);
+        let packed = self.alloc_val(IntTy::U64);
+        instrs.push(InstrV2::Call {
+            dst: packed,
+            callee,
+            args: vec![lhs, rhs],
+        });
+        let product = self.emit_cast(instrs, packed, IntTy::U64, word, false);
+        let high = self.emit_binary_const(instrs, BinOpV2::ShrU, IntTy::U64, packed, 32);
+        let past = self.emit_cast(instrs, high, IntTy::U64, word, false);
+        let (Some(lhs_sign), Some(rhs_sign)) = (lhs_sign, rhs_sign) else {
+            return (product, past);
+        };
+        let sign = self.emit_binary(instrs, BinOpV2::Xor, op_ty, lhs_sign, rhs_sign);
+        // The least value has a magnitude one above that of the greatest.
+        let negative = self.emit_cast(instrs, sign, op_ty, word, false);
+        let negative = self.emit_binary_const(instrs, BinOpV2::And, word, negative, 1);
+        let limit = self.emit_const(instrs, word, op_ty.sign_bit() - 1);
+        let limit = self.emit_binary(instrs, BinOpV2::Add, word, limit, negative);
+        let above = self.emit_binary(instrs, BinOpV2::GtU, word, product, limit);
+        let ovf = self.emit_binary(instrs, BinOpV2::Or, word, past, above);
+        let product = self.emit_cast(instrs, product, word, op_ty, false);
+        let flipped = self.emit_binary(instrs, BinOpV2::Xor, op_ty, product, sign);
+        (
+            self.emit_binary(instrs, BinOpV2::Sub, op_ty, flipped, sign),
+            ovf,
+        )
+    }
+
     fn eval_binop_with_overflow(
         &mut self,
         op: BinOp,
@@ -2044,29 +2256,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 };
                 (res, ovf)
             }
-            BinOp::MulWithOverflow => {
-                let res = self.emit_mul(op_ty, lhs, rhs, instrs);
-                let zero = self.emit_const(instrs, op_ty, 0);
-                let a_is_zero = self.emit_binary(instrs, BinOpV2::Eq, op_ty, lhs, zero);
-                let a_is_nz = self.emit_binary(instrs, BinOpV2::Ne, op_ty, lhs, zero);
-                let a_is_zero_ty = self.emit_cast(instrs, a_is_zero, IntTy::U32, op_ty, false);
-                let safe_a = self.emit_binary(instrs, BinOpV2::Or, op_ty, lhs, a_is_zero_ty);
-                let q = self.emit_div_rem(false, op_ty, res, safe_a, instrs);
-                let q_ne_b = self.emit_binary(instrs, BinOpV2::Ne, op_ty, q, rhs);
-                let div_ovf = self.emit_binary(instrs, BinOpV2::And, IntTy::U32, a_is_nz, q_ne_b);
-                let ovf = if signed {
-                    let neg_one = self.emit_const(instrs, op_ty, op_ty.mask());
-                    let int_min = self.emit_const(instrs, op_ty, op_ty.sign_bit());
-                    let a_is_neg1 = self.emit_binary(instrs, BinOpV2::Eq, op_ty, lhs, neg_one);
-                    let b_is_min = self.emit_binary(instrs, BinOpV2::Eq, op_ty, rhs, int_min);
-                    let neg1_min =
-                        self.emit_binary(instrs, BinOpV2::And, IntTy::U32, a_is_neg1, b_is_min);
-                    self.emit_binary(instrs, BinOpV2::Or, IntTy::U32, neg1_min, div_ovf)
-                } else {
-                    div_ovf
-                };
-                (res, ovf)
-            }
+            BinOp::MulWithOverflow => self.emit_mul_overflow(op_ty, lhs, rhs, instrs),
             other => {
                 return Err(format!(
                     "internal error: `{other:?}` is not a checked-overflow binary op"

@@ -10,19 +10,21 @@
 //! `Assert` check lowered to `TermV2::Trap` (dynamic divisors) or after MIR optimization
 //! has proved the divisor nonzero (constant divisors).
 //!
-//! Every helper is `O(width)` in executed instructions and is bit-exact modulo
+//! Every arithmetic helper is `O(width)` in executed instructions and is bit-exact modulo
 //! `2^width`, which is exactly the semantics of `wrapping_mul`, `unchecked_mul`,
 //! and (for a nonzero divisor) of truncating `div`/`rem`.
 
 use std::collections::HashMap;
 
-use magnetite_ir_v2::{BinOpV2, BlockV2, FunctionV2, InstrV2, IntTy, MemWidth, TermV2};
+use magnetite_ir_v2::{BinOpV2, BlockV2, CastOp, FunctionV2, InstrV2, IntTy, MemWidth, TermV2};
 
 /// The integer helper families generated on demand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArithKind {
     /// Modular (wrapping) multiplication.
     Mul,
+    /// 32-bit multiplication that also says whether the product fits: `build_mul_overflow`.
+    MulOverflow,
     /// Truncating unsigned division.
     UDiv,
     /// Truncating unsigned remainder.
@@ -202,6 +204,131 @@ fn build_mul(ty: IntTy) -> FunctionV2 {
     }
 }
 
+/// `build_mul` on 32-bit factors, widened to 64 bits with bit 32 set where the whole
+/// product does not fit 32 bits.
+///
+/// The product does not fit where an addition carries, or where the doubled factor loses
+/// its top bit while a bit of the halved one is still to come: the copy that bit adds is
+/// then past 32 bits by itself.
+fn build_mul_overflow() -> FunctionV2 {
+    let ty = IntTy::U32;
+    let mut b = Builder::new(ty);
+
+    // 0: the smaller factor counts the iterations.
+    let mut entry = Vec::new();
+    let swap = b.bin(&mut entry, BinOpV2::LtU, 0, 1);
+    let entry_term = TermV2::BrIf {
+        cond: swap,
+        then_target: 1,
+        then_args: vec![1, 0],
+        else_target: 1,
+        else_args: vec![0, 1],
+    };
+
+    // 1: (doubled, halved).
+    let start = b.params(2);
+    let mut start_instrs = Vec::new();
+    let zero = b.konst(&mut start_instrs, 0);
+    let more = b.bin(&mut start_instrs, BinOpV2::Ne, start[1], zero);
+    let start_term = TermV2::BrIf {
+        cond: more,
+        then_target: 2,
+        then_args: vec![zero, start[0], start[1], zero],
+        else_target: 3,
+        else_args: vec![zero, zero],
+    };
+
+    // 2: one bit of the halved factor — (result, doubled, halved, overflowed).
+    let body = b.params(4);
+    let mut body_instrs = Vec::new();
+    let one = b.konst(&mut body_instrs, 1);
+    let zero = b.konst(&mut body_instrs, 0);
+    let top_bit = b.konst(&mut body_instrs, 31);
+    let low_bit = b.bin(&mut body_instrs, BinOpV2::And, body[2], one);
+    let mask = b.bin(&mut body_instrs, BinOpV2::Sub, zero, low_bit);
+    let term = b.bin(&mut body_instrs, BinOpV2::And, body[1], mask);
+    let sum = b.bin(&mut body_instrs, BinOpV2::Add, body[0], term);
+    let carried = b.bin(&mut body_instrs, BinOpV2::LtU, sum, term);
+    let halved = b.bin(&mut body_instrs, BinOpV2::ShrU, body[2], one);
+    let more = b.bin(&mut body_instrs, BinOpV2::Ne, halved, zero);
+    let top = b.bin(&mut body_instrs, BinOpV2::ShrU, body[1], top_bit);
+    let lost = b.bin(&mut body_instrs, BinOpV2::And, top, more);
+    let overflowed = b.bin(&mut body_instrs, BinOpV2::Or, body[3], carried);
+    let overflowed = b.bin(&mut body_instrs, BinOpV2::Or, overflowed, lost);
+    let doubled = b.bin(&mut body_instrs, BinOpV2::Shl, body[1], one);
+    let body_term = TermV2::BrIf {
+        cond: more,
+        then_target: 2,
+        then_args: vec![sum, doubled, halved, overflowed],
+        else_target: 3,
+        else_args: vec![sum, overflowed],
+    };
+
+    // 3: (result, overflowed) as one value.
+    let ret = b.params(2);
+    let wide = IntTy::U64;
+    let mut ret_instrs = Vec::new();
+    let mut widen = |b: &mut Builder, src: u32| {
+        let dst = b.val(wide);
+        ret_instrs.push(InstrV2::Cast {
+            dst,
+            op: CastOp::ZExt,
+            src_ty: ty,
+            dst_ty: wide,
+            src,
+        });
+        dst
+    };
+    let (low, flag) = (widen(&mut b, ret[0]), widen(&mut b, ret[1]));
+    let (by, high, packed) = (b.val(wide), b.val(wide), b.val(wide));
+    ret_instrs.push(InstrV2::Const {
+        dst: by,
+        ty: wide,
+        val: 32,
+    });
+    for (dst, op, lhs, rhs) in [
+        (high, BinOpV2::Shl, flag, by),
+        (packed, BinOpV2::Or, low, high),
+    ] {
+        ret_instrs.push(InstrV2::Binary {
+            dst,
+            op,
+            op_ty: wide,
+            lhs,
+            rhs,
+        });
+    }
+
+    FunctionV2 {
+        name: Vec::new(),
+        value_types: b.value_types,
+        param_count: 2,
+        ret_ty: wide,
+        blocks: vec![
+            BlockV2 {
+                params: vec![0, 1],
+                instrs: entry,
+                term: entry_term,
+            },
+            BlockV2 {
+                params: start,
+                instrs: start_instrs,
+                term: start_term,
+            },
+            BlockV2 {
+                params: body,
+                instrs: body_instrs,
+                term: body_term,
+            },
+            BlockV2 {
+                params: ret,
+                instrs: ret_instrs,
+                term: TermV2::Return { val: packed },
+            },
+        ],
+    }
+}
+
 /// Restoring division/remainder that only visits the quotient bits that can be set.
 ///
 /// The divisor is first shifted up while it stays at most half the dividend, by an eighth of
@@ -354,8 +481,11 @@ fn build_div_rem(ty: IntTy, remainder: bool) -> FunctionV2 {
     }
 }
 
+/// Chunks that one iteration of `build_copy` moves while that many are left.
+const COPY_UNROLL: u32 = 4;
+
 /// `copy(dst, src, count)`: copies `count` chunks of `width` from `src` to `dst`, lowest
-/// address first, and returns zero.
+/// address first and one at a time, and returns zero.
 ///
 /// With `dst` above `src` and the ranges overlapping, the chunks between the two addresses
 /// repeat through the destination, which is how an array is filled with its first element.
@@ -365,38 +495,76 @@ fn build_copy(width: MemWidth) -> FunctionV2 {
     let mut b = Builder::new(ty);
     let entry = vec![0, 1, b.val(ty)];
 
-    // 1: loop header — (dst, src, count).
-    let header = b.params(3);
-    let mut header_instrs = Vec::new();
-    let zero = b.konst(&mut header_instrs, 0);
-    let more = b.bin(&mut header_instrs, BinOpV2::Ne, header[2], zero);
+    // Moves `chunks` chunks from (dst, src, count) and counts them off.
+    let moved = |b: &mut Builder, from: &[u32], chunks: u32, instrs: &mut Vec<InstrV2>| {
+        for at in 0..chunks {
+            let (mut dst, mut src) = (from[0], from[1]);
+            if at > 0 {
+                let offset = b.konst(instrs, u64::from(at * width.bytes()));
+                dst = b.bin(instrs, BinOpV2::Add, dst, offset);
+                src = b.bin(instrs, BinOpV2::Add, src, offset);
+            }
+            let chunk = b.val(chunk_ty);
+            instrs.push(InstrV2::Load {
+                dst: chunk,
+                width,
+                signed: false,
+                dst_ty: chunk_ty,
+                addr: src,
+            });
+            instrs.push(InstrV2::Store {
+                width,
+                addr: dst,
+                val: chunk,
+            });
+        }
+        let step = b.konst(instrs, u64::from(chunks * width.bytes()));
+        let next_dst = b.bin(instrs, BinOpV2::Add, from[0], step);
+        let next_src = b.bin(instrs, BinOpV2::Add, from[1], step);
+        let count = b.konst(instrs, u64::from(chunks));
+        let next_count = b.bin(instrs, BinOpV2::Sub, from[2], count);
+        vec![next_dst, next_src, next_count]
+    };
+    // Whether (dst, src, count) has `chunks` chunks left: on to `body` with them, else
+    // to `otherwise`.
+    let enough = |b: &mut Builder, from: Vec<u32>, chunks: u32, instrs: &mut Vec<InstrV2>| {
+        let least = b.konst(instrs, u64::from(chunks));
+        b.bin(instrs, BinOpV2::GeU, from[2], least)
+    };
 
-    // 2: copy one chunk.
-    let body = b.params(3);
-    let mut body_instrs = Vec::new();
-    let chunk = b.val(chunk_ty);
-    body_instrs.push(InstrV2::Load {
-        dst: chunk,
-        width,
-        signed: false,
-        dst_ty: chunk_ty,
-        addr: body[1],
-    });
-    body_instrs.push(InstrV2::Store {
-        width,
-        addr: body[0],
-        val: chunk,
-    });
-    let step = b.konst(&mut body_instrs, u64::from(width.bytes()));
-    let next_dst = b.bin(&mut body_instrs, BinOpV2::Add, body[0], step);
-    let next_src = b.bin(&mut body_instrs, BinOpV2::Add, body[1], step);
-    let one = b.konst(&mut body_instrs, 1);
-    let next_count = b.bin(&mut body_instrs, BinOpV2::Sub, body[2], one);
+    // 1: (dst, src, count), before the first chunk.
+    let start = b.params(3);
+    let mut start_instrs = Vec::new();
+    let start_many = enough(&mut b, start.clone(), COPY_UNROLL, &mut start_instrs);
 
-    // 3: done.
+    // 2: several chunks, while that many are left.
+    let many = b.params(3);
+    let mut many_instrs = Vec::new();
+    let after_many = moved(&mut b, &many, COPY_UNROLL, &mut many_instrs);
+    let again_many = enough(&mut b, after_many.clone(), COPY_UNROLL, &mut many_instrs);
+
+    // 3: (dst, src, count) with fewer left than block 2 moves.
+    let rest = b.params(3);
+    let mut rest_instrs = Vec::new();
+    let rest_any = enough(&mut b, rest.clone(), 1, &mut rest_instrs);
+
+    // 4: one chunk.
+    let single = b.params(3);
+    let mut single_instrs = Vec::new();
+    let after_single = moved(&mut b, &single, 1, &mut single_instrs);
+    let again_single = enough(&mut b, after_single.clone(), 1, &mut single_instrs);
+
+    // 5: done.
     let mut done_instrs = Vec::new();
     let result = b.konst(&mut done_instrs, 0);
 
+    let branch = |cond, then_target, else_target, args: Vec<u32>| TermV2::BrIf {
+        cond,
+        then_target,
+        then_args: args.clone(),
+        else_target,
+        else_args: if else_target == 5 { Vec::new() } else { args },
+    };
     FunctionV2 {
         name: Vec::new(),
         value_types: b.value_types,
@@ -412,23 +580,24 @@ fn build_copy(width: MemWidth) -> FunctionV2 {
                 },
             },
             BlockV2 {
-                params: header.clone(),
-                instrs: header_instrs,
-                term: TermV2::BrIf {
-                    cond: more,
-                    then_target: 2,
-                    then_args: header,
-                    else_target: 3,
-                    else_args: Vec::new(),
-                },
+                params: start.clone(),
+                instrs: start_instrs,
+                term: branch(start_many, 2, 3, start),
             },
             BlockV2 {
-                params: body,
-                instrs: body_instrs,
-                term: TermV2::Jump {
-                    target: 1,
-                    args: vec![next_dst, next_src, next_count],
-                },
+                params: many,
+                instrs: many_instrs,
+                term: branch(again_many, 2, 3, after_many),
+            },
+            BlockV2 {
+                params: rest.clone(),
+                instrs: rest_instrs,
+                term: branch(rest_any, 4, 5, rest),
+            },
+            BlockV2 {
+                params: single,
+                instrs: single_instrs,
+                term: branch(again_single, 4, 5, after_single),
             },
             BlockV2 {
                 params: Vec::new(),
@@ -634,11 +803,16 @@ impl ArithHelpers {
         let ty = unsigned_ty(bits);
         let function = match kind {
             ArithKind::Mul => build_mul(ty),
+            ArithKind::MulOverflow => {
+                assert_eq!(bits, 32, "a narrower product fits 32 bits whole");
+                build_mul_overflow()
+            }
             ArithKind::UDiv => build_div_rem(ty, false),
             ArithKind::URem => build_div_rem(ty, true),
         };
         let operation = match kind {
             ArithKind::Mul => "mul",
+            ArithKind::MulOverflow => "mulo",
             ArithKind::UDiv => "udiv",
             ArithKind::URem => "urem",
         };
@@ -877,7 +1051,11 @@ mod tests {
         for width in [MemWidth::Byte, MemWidth::Half, MemWidth::Word] {
             let module = copy_module(width, false);
             let bytes = width.bytes() as usize;
-            for count in [0usize, 1, 5] {
+            // Up to what leaves the two ranges of the first copy apart.
+            for count in [0usize, 1, 3, 4, 5, 8, 11]
+                .into_iter()
+                .filter(|c| c * bytes <= 24)
+            {
                 let run = |dst: usize, src: usize| {
                     let args = [dst as u64, src as u64, count as u64];
                     let outcome = eval_v2_module(&module, 0, &args, &init, FUEL).expect("copy");
@@ -913,6 +1091,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mul_overflow_matches_the_wide_product() {
+        let mut helpers = ArithHelpers::new(0);
+        let idx = helpers.get_or_insert(ArithKind::MulOverflow, 32);
+        let (functions, _, param_types, ret_types) = helpers.finish();
+        assert_eq!(param_types, vec![vec![IntTy::U32, IntTy::U32]]);
+        assert_eq!(ret_types, vec![IntTy::U64]);
+        let module = ModuleV2 {
+            version: MINI_IR_V2_VERSION,
+            feature_flags: 0,
+            mem_size: 0,
+            entry_func: idx,
+            functions,
+        };
+        assert!(validate_v2_module(&module));
+        let edges = [
+            0u32,
+            1,
+            2,
+            3,
+            0xFFFF,
+            0x1_0000,
+            0x1_0001,
+            0x7FFF_FFFF,
+            0x8000_0000,
+        ];
+        let top = [0x8000_0001u32, 0xAAAA_AAAB, 0xFFFF_FFFE, 0xFFFF_FFFF];
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Operands of every length, so that products on both sides of 32 bits come up.
+            (state >> 32) as u32 >> (state % 32)
+        };
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for a in edges.into_iter().chain(top) {
+            pairs.extend(edges.into_iter().chain(top).map(|b| (a, b)));
+        }
+        pairs.extend((0..20_000).map(|_| (random(), random())));
+        // The quotients around `2^32`, where the product just fits or just does not.
+        for a in (0..2000).map(|_| random().max(1)) {
+            let b = ((1u64 << 32) / u64::from(a)) as u32;
+            pairs.extend([(a, b.wrapping_sub(1)), (a, b), (a, b.wrapping_add(1))]);
+        }
+        let mut overflows = 0;
+        for (a, b) in pairs {
+            let args = vec![u64::from(a), u64::from(b)];
+            let got = eval_v2_module(&module, idx, &args, &[], FUEL)
+                .unwrap()
+                .value;
+            let (product, overflowed) = a.overflowing_mul(b);
+            let expected = u64::from(product) | u64::from(overflowed) << 32;
+            assert_eq!(got, expected, "{a} * {b}");
+            overflows += u32::from(overflowed);
+        }
+        assert!(overflows > 5000, "only {overflows} products that overflow");
     }
 
     #[test]
