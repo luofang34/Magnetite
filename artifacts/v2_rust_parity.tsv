@@ -185,6 +185,8 @@ loop_checks_kept	off	ok
 loop_checks_kept	on	ok
 loop_checks_proved	off	ok
 loop_checks_proved	on	ok
+loops_written_out	off	ok
+loops_written_out	on	ok
 many_args	off	ok
 many_args	on	ok
 match_int	off	ok

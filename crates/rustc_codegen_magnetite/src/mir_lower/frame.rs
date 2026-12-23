@@ -305,7 +305,12 @@ fn survey(f: &FunctionV2, info: &StackInfo, sp_callee: &impl Fn(u32) -> bool) ->
                 found.above_escapes = true;
                 return;
             }
-            Known::At { formed, .. } => formed,
+            Known::At { formed, offset } => {
+                // An address moved out of the slot it was formed in may be anywhere.
+                let inside = |slot: (i32, i32)| slot.0 <= offset && offset <= slot.1;
+                found.lost |= formed < 0 && !around(formed).any(inside);
+                formed
+            }
             _ => return,
         };
         if formed >= 0 {

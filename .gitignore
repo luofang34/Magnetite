@@ -25,3 +25,6 @@ Thumbs.db
 *~
 .vscode/
 .idea/
+
+# Compiler crash dumps
+rustc-ice-*.txt

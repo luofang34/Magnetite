@@ -50,6 +50,9 @@
 //!   kept in values afterwards where no address that reaches them leaves the function's
 //!   sight (`frame`). Values and block parameters nothing reads are dropped, and block
 //!   parameters that every edge gives the same value are one (`prune`).
+//! - A loop that constants on the way in count the rounds of, sixteen at most, is written
+//!   out round by round, each with its index a constant (`unroll`): an array it fills is
+//!   then bytes of the frame at known offsets, which `frame` keeps in values.
 //! - A branch the edges into its block settle is a jump, and a value they pin down a
 //!   constant: each block parameter has the range its values lie in, each block the
 //!   comparisons of its parameters that earlier branches made (`known`). An index the
@@ -106,6 +109,7 @@ mod known;
 mod local;
 mod mem;
 mod prune;
+mod unroll;
 use data::StaticData;
 use indirect::{CallShape, Candidate, FnNumbers};
 use mem::{FramePlan, MemAddr};
@@ -187,6 +191,9 @@ const MAX_WIDE_MUL_STEPS: u32 = 16;
 
 /// Rounds of settling what is known of the values of a function (`known`).
 const KNOWN_ROUNDS: usize = 4;
+
+/// Times loops are written out and frames kept in values, each making way for the other.
+const UNROLL_ROUNDS: usize = 3;
 
 /// Default size (bytes) of the stack above that memory when `MAGNETITE_STACK_SIZE` is not set.
 const DEFAULT_STACK_SIZE: u32 = 16384;
@@ -999,7 +1006,18 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         &mut func_param_types,
         &mut func_ret_types,
     );
-    frame::keep_frames_in_values(&mut functions, &stack);
+    // What counts a loop's rounds may be in the frame until the frame pass has it in a
+    // value, and an array stays in the frame until the loop over it is written out.
+    for _ in 0..UNROLL_ROUNDS {
+        let mut written = false;
+        for (f, info) in functions.iter_mut().zip(&mut stack) {
+            written |= unroll::write_out_loops(f, info);
+        }
+        frame::keep_frames_in_values(&mut functions, &stack);
+        if !written {
+            break;
+        }
+    }
     for f in &mut functions {
         prune::drop_unread(f);
         // A branch that went leaves less to know against in the blocks after it.
@@ -1020,7 +1038,16 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     let traps = |f: &FunctionV2| f.blocks.iter().any(|b| matches!(b.term, TermV2::Trap));
     let uses_trap = functions.iter().any(traps);
 
-    let mem_size = if !data.is_empty() {
+    // A module whose code reads and writes no memory is given none, and its functions then
+    // neither take nor keep the memory's base.
+    let accesses = |i: &InstrV2| matches!(i, InstrV2::Load { .. } | InstrV2::Store { .. });
+    let touches_mem = functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .any(|b| b.instrs.iter().any(accesses));
+    let mem_size = if !touches_mem && caller_mem.is_none() {
+        0
+    } else if !data.is_empty() {
         data.end()
     } else if uses_stack {
         stack_top

@@ -157,6 +157,22 @@ pub fn run_by_block(
     )
 }
 
+/// `run`, and how many times the instruction at each address executed.
+pub fn run_by_instruction(
+    image: &Image,
+    func: usize,
+    arg_tys: &[IntTy],
+    ret_ty: IntTy,
+    args: &[u64],
+    init_mem: &[u8],
+) -> Result<(RunResult, BTreeMap<u64, u64>), RunError> {
+    let counter = Counter::Instructions;
+    let profile = Some(BTreeMap::new());
+    run_on_unicorn(
+        image, func, arg_tys, ret_ty, args, init_mem, counter, profile,
+    )
+}
+
 /// `run`, and the instructions executed in each function of the image: `entries[i]` up to
 /// the next entry above it.
 pub fn run_profiled(
