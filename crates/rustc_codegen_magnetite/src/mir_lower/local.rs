@@ -177,6 +177,21 @@ impl Block<'_> {
             return;
         }
         let ((left, left_by), (right, right_by)) = (self.parts(lhs), self.parts(rhs));
+        // Two sums of one value are as far apart as their constants: an address and the
+        // end of what it starts.
+        if left == right && constants == (None, None) {
+            let apart = left_by.wrapping_sub(right_by) & ty.mask();
+            let settled = match op {
+                BinOpV2::Sub => Some((ty, apart)),
+                BinOpV2::Eq => Some((op.result_ty(ty), u64::from(apart == 0))),
+                BinOpV2::Ne => Some((op.result_ty(ty), u64::from(apart != 0))),
+                _ => None,
+            };
+            if let Some((ty, val)) = settled {
+                self.konst(Some(dst), ty, val);
+                return;
+            }
+        }
         // A constant that was added under the operation, added after it, and what the
         // operation is of then.
         let after = match (op, constants) {
@@ -632,6 +647,35 @@ mod tests {
         let shifts =
             |instr: &InstrV2| matches!(instr, InstrV2::Binary { op, .. } if *op == BinOpV2::Shl);
         assert_eq!((loads(&after), count(&after, shifts)), (2, 1));
+    }
+
+    /// How far apart two sums of one value are, and whether they are the same, does not
+    /// depend on the value.
+    #[test]
+    fn sums_of_one_value_are_as_far_apart_as_their_constants() {
+        let mut b = Build::new();
+        let start = b.op_const(BinOpV2::Shl, 0, 3);
+        let end = b.op_const(BinOpV2::Add, start, 40);
+        let third = b.op_const(BinOpV2::Add, start, 16);
+        let back = b.op_const(BinOpV2::Sub, end, 24);
+        let apart = b.op(BinOpV2::Sub, end, third);
+        let behind = b.op(BinOpV2::Sub, start, end);
+        let same = b.op(BinOpV2::Eq, back, third);
+        let other = b.op(BinOpV2::Ne, back, third);
+        let ends = b.op(BinOpV2::Eq, start, end);
+        let differ = b.op(BinOpV2::Ne, end, start);
+        let itself = b.op(BinOpV2::Sub, 1, 1);
+        // Told apart by what each is shifted by.
+        let mut all = b.op(BinOpV2::Xor, apart, behind);
+        for (by, value) in [same, other, ends, differ, itself].into_iter().enumerate() {
+            let shifted = b.op_const(BinOpV2::Shl, value, 8 + by as u64);
+            all = b.op(BinOpV2::Add, all, shifted);
+        }
+        let after = shared(&b.module(all));
+        let ops = [BinOpV2::Sub, BinOpV2::Eq, BinOpV2::Ne];
+        let told =
+            |instr: &InstrV2| matches!(instr, InstrV2::Binary { op, .. } if ops.contains(op));
+        assert_eq!(count(&after, told), 0);
     }
 
     #[test]

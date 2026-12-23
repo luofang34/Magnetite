@@ -34,7 +34,8 @@
 //!   `TerminatorKind::Assert` checks (overflow, divide-by-zero, signed `INT_MIN / -1`,
 //!   shift-count bounds) lower to `TermV2::BrIf` branching to a per-function `TermV2::Trap`
 //!   block, setting `MINI_IR_V2_FEATURE_TRAP` in `ModuleV2::feature_flags` when emitted.
-//!   Modules without any trap keep `feature_flags = 0`.
+//!   Modules without any trap keep `feature_flags = 0`. An overflow check that a function
+//!   of `core` leaves to the crate it is used in is made only with `-C overflow-checks`.
 //! - Panics: a diverging call into `core` (`panic!`, `assert!`, `unreachable!`, `unwrap`
 //!   failures) and MIR `Unreachable` lower to `TermV2::Trap`, as does every block that can only
 //!   lead to one (`plan_blocks`); a `#[panic_handler]` is never run.
@@ -1029,7 +1030,19 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
             // written out.
             for _ in 0..UNROLL_ROUNDS {
                 let mut written = false;
+                let helpers = helpers_of(&func_names);
                 for (f, info) in functions.iter_mut().zip(&mut stack) {
+                    // A loop is written out where one way leads into it: the branches
+                    // before it that can only go one way go first.
+                    let sps: Vec<u32> = info.root.iter().chain(&info.taken).copied().collect();
+                    prune::drop_unread(f);
+                    for _ in 0..KNOWN_ROUNDS {
+                        if !known::settle(f, &helpers, &sps) {
+                            break;
+                        }
+                        prune::drop_unread(f);
+                        inline::join_blocks(f, info);
+                    }
                     written |= unroll::write_out_loops(f, info);
                 }
                 frame::keep_frames_in_values(&mut functions, &stack);
@@ -1043,7 +1056,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
             prune::drop_unread(f);
             // A branch that went leaves less to know against in the blocks after it.
             for _ in 0..KNOWN_ROUNDS {
-                if !known::settle(f, &helpers) {
+                if !known::settle(f, &helpers, &[]) {
                     break;
                 }
                 prune::drop_unread(f);
@@ -3261,6 +3274,14 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     target: tgt_ir,
                     args,
                 }
+            }
+            // A function of another crate that takes its overflow checks from the crate
+            // that uses it brings them along: they are made only where this crate asks.
+            TerminatorKind::Assert { msg, target, .. }
+                if !tcx.sess.overflow_checks() && msg.is_optional_overflow_check() =>
+            {
+                let (target, args) = self.edge(*target, &env, &mut instrs)?;
+                TermV2::Jump { target, args }
             }
             TerminatorKind::Assert {
                 cond,

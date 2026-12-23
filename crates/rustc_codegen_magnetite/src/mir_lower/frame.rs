@@ -289,19 +289,30 @@ fn known_values(
                         };
                         let whole = indexed.stride > 0 && element.1 <= to;
                         let within = Known::Within { at, element, array };
-                        (op == BinOpV2::Add && index == Known::Other && whole).then_some(within)
+                        // An index that is a constant after all: an address formed at
+                        // the array, wherever the stack pointer plus the index is.
+                        let fixed = |by: u64| Known::At {
+                            formed: from,
+                            offset: at.wrapping_add(by as u32 as i32),
+                        };
+                        match (index, base) {
+                            _ if op != BinOpV2::Add || !whole => None,
+                            (Known::Other, _) => Some(within),
+                            (Known::Const(by), Known::Sp(_) | Known::At { .. }) => Some(fixed(by)),
+                            _ => None,
+                        }
                     };
                     let value = match (op, a, b) {
                         (_, Known::Const(a), Known::Const(b)) => {
                             Known::Const(eval_binop_v2(op, op_ty, a, b))
                         }
+                        _ if element(lhs, b).or_else(|| element(rhs, a)).is_some() => {
+                            element(lhs, b).or_else(|| element(rhs, a)).unwrap()
+                        }
                         (BinOpV2::Add | BinOpV2::Sub, address, Known::Const(by)) => {
                             moved(address, by)
                         }
                         (BinOpV2::Add, Known::Const(by), address) => moved(address, by),
-                        _ if element(lhs, b).or_else(|| element(rhs, a)).is_some() => {
-                            element(lhs, b).or_else(|| element(rhs, a)).unwrap()
-                        }
                         (BinOpV2::Add, Known::Sp(sp) | Known::Indexed(sp), Known::Other)
                         | (BinOpV2::Add, Known::Other, Known::Sp(sp) | Known::Indexed(sp)) => {
                             Known::Indexed(sp)
@@ -1264,6 +1275,46 @@ mod tests {
         });
         let before = module(vec![f]);
         assert_eq!(kept_in_values(&before, &[info], &INPUTS), before);
+    }
+
+    /// An index that turns out a constant gives an address in the array, though the stack
+    /// pointer plus the index is above the frame.
+    #[test]
+    fn a_constant_index_is_an_address_in_its_array() {
+        let mut w = Writer::default();
+        let (x, y) = (w.value(U32), w.value(U32));
+        let top = w.constant(TOP as u32);
+        for element in 0..4 {
+            let addr = w.at(top, -32 + 4 * element);
+            let val = w.constant(0x0101_0101 * (element as u32 + 1));
+            let val = w.binary(BinOpV2::Xor, val, x);
+            w.store(addr, MemWidth::Word, val);
+        }
+        let beside = w.at(top, -12);
+        w.store(beside, MemWidth::Word, y);
+        let index = w.constant(8);
+        let sum = w.binary(BinOpV2::Add, top, index);
+        let element = w.at(sum, -32);
+        let third = w.load(element, MemWidth::Word, false, U32);
+        let beside = w.load(beside, MemWidth::Word, false, U32);
+        let result = w.binary(BinOpV2::Xor, third, beside);
+        let block = w.block(vec![x, y], TermV2::Return { val: result });
+        let mut info = StackInfo {
+            root: Some(top),
+            taken: Vec::new(),
+            slots: vec![(top, -32, -8)],
+            indexed: Vec::new(),
+        };
+        let before = module(vec![w.function(2, vec![block])]);
+        assert_eq!(kept_in_values(&before, &[info.clone()], &INPUTS), before);
+        info.indexed.push(Indexed {
+            sum,
+            base: top,
+            array: (-32, -16),
+            stride: 4,
+        });
+        let after = kept_in_values(&before, &[info], &INPUTS);
+        assert_eq!(memory_instrs(&after.functions[0]), 0);
     }
 
     /// Two elements of two halves and a word each, and a word beside them: `x` picks the
