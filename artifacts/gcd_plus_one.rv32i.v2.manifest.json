@@ -3,31 +3,31 @@
   "artifact_name": "gcd_plus_one",
   "entry_func": 1,
   "entry_name": "gcd_plus_one",
-  "entry_pc_offset": 96,
+  "entry_pc_offset": 60,
   "mini_ir_version": 2,
   "mem_size": 0,
   "isa_spec_revision": "RISC-V Unprivileged ISA Specification v20191213 (RV32I Base Integer ISA, ILP32 ABI)",
   "verification_mode": "two-gate-translation-validation (Gate 1 validate_ir_opt + Gate 2 validate_rv32i_v2)",
   "input_ir_sha256": "60d5ce901d9aaf4b9da53eb7501b2953367d2745afc70b0752748e6146afe79b",
   "opt_ir_sha256": "1bf1c750d1381355045a746e6228d5643e63393a241e6f49d9ec6d1724a1c048",
-  "code_sha256": "aa78547b134a0bfa324b83554626612f8dbf883585d6e39998412bc5ed619eaf",
-  "code_byte_len": 164,
-  "instr_count": 41,
+  "code_sha256": "d86096a1277844f43dd6e0db4afefe9f716080b2f668edae2a01d728d2a7ce04",
+  "code_byte_len": 88,
+  "instr_count": 22,
   "orig_ir_instrs": 13,
   "opt_ir_instrs": 8,
   "stack_bound": "static",
   "static_peak_stack_bytes": 32,
   "max_frame_bytes": 16,
   "elf_type": "ET_REL (linkable RV32I ELF32 relocatable object exporting all function symbols; requires caller/startup harness)",
-  "elf_sha256": "f017a60aeb3b9aba83ff054ece3d318053de7dfbe3289e8272f0a9822da88d26",
-  "elf_byte_len": 532,
+  "elf_sha256": "f426fe8d9aebc868c075f97f766776139d70e425165d3828087910d487de077b",
+  "elf_byte_len": 456,
   "functions": [
-    { "index": 0, "name": "gcd", "entry_pc_offset": 0, "frame_bytes": 16, "spill_slots": 0, "saved_regs": [8, 9] },
-    { "index": 1, "name": "gcd_plus_one", "entry_pc_offset": 96, "frame_bytes": 16, "spill_slots": 0, "saved_regs": [8, 9] }
+    { "index": 0, "name": "gcd", "entry_pc_offset": 0, "frame_bytes": 16, "spill_slots": 0, "saved_regs": [] },
+    { "index": 1, "name": "gcd_plus_one", "entry_pc_offset": 60, "frame_bytes": 16, "spill_slots": 0, "saved_regs": [] }
   ],
   "branch_trace": [
-    { "func_idx": 0, "orig_block": 1, "kind": "emitted", "opt_block": 1, "branch_pc_offset": 28, "opcode": "beq", "cond_reg": 5, "then_edge_pc_offset": 32, "else_edge_pc_offset": 36, "then_block_pc_offset": 72, "else_block_pc_offset": 36 },
-    { "func_idx": 0, "orig_block": 2, "kind": "emitted", "opt_block": 2, "branch_pc_offset": 40, "opcode": "bne", "cond_reg": 5, "then_edge_pc_offset": 48, "else_edge_pc_offset": 44, "then_block_pc_offset": 48, "else_block_pc_offset": 60 }
+    { "func_idx": 0, "orig_block": 1, "kind": "emitted", "opt_block": 1, "branch_pc_offset": 12, "opcode": "beq", "cond_reg": 5, "then_edge_pc_offset": 16, "else_edge_pc_offset": 20, "then_block_pc_offset": 48, "else_block_pc_offset": 20 },
+    { "func_idx": 0, "orig_block": 2, "kind": "emitted", "opt_block": 2, "branch_pc_offset": 24, "opcode": "bne", "cond_reg": 5, "then_edge_pc_offset": 32, "else_edge_pc_offset": 28, "then_block_pc_offset": 32, "else_block_pc_offset": 40 }
   ],
   "post_processing": "none (direct verified RV32I machine-code bytes; ELF wrapper carries verbatim .text)"
 }
