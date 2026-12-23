@@ -12,6 +12,7 @@ members = [
 ]
 exclude = [
     "crates/rustc_codegen_magnetite",
+    "crates/magnetite-bench",
 ]
 
 [workspace.package]
