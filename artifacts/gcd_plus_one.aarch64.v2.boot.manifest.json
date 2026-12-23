@@ -16,8 +16,8 @@
     "halt_pc": "0x0000000040000030",
     "halt_offset": 48,
     "stub_byte_len": 52,
-    "code_byte_len": 196,
-    "image_byte_len": 248,
+    "code_byte_len": 116,
+    "image_byte_len": 168,
     "stack_top": "0x0000000040010000",
     "stack_lo": "0x000000004000c000",
     "stack_budget": 16384,
@@ -28,9 +28,9 @@
   },
   "input_ir_sha256": "60d5ce901d9aaf4b9da53eb7501b2953367d2745afc70b0752748e6146afe79b",
   "opt_ir_sha256": "1bf1c750d1381355045a746e6228d5643e63393a241e6f49d9ec6d1724a1c048",
-  "code_sha256": "70465fd153aaee082c7ed52d926b5637a56ef6b1693c09ea9b9468276021623d",
-  "boot_image_sha256": "f5082a8004b1d884d2c3caea5681be7999d38954e89f6e3c7ce7be12f6bfbb45",
+  "code_sha256": "2642b4d9ff3cc83d6a48ef0f604f845975df37ff4d8aba6e13caba88515b8ed3",
+  "boot_image_sha256": "4979ada409200ff250718ed8a4c72f2a999b8c1f6fe7a1fcf0dc4f969b513338",
   "stack_bound": "static (discharged inside verified config check)",
-  "static_peak_stack_bytes": 64,
+  "static_peak_stack_bytes": 32,
   "post_processing": "none (flat image = startup_stub ++ verified .text verbatim; no linker or relocations)"
 }
