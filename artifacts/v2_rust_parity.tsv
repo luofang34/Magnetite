@@ -55,6 +55,8 @@ bool_char_fields	off	ok
 bool_char_fields	on	ok
 bool_logic	off	ok
 bool_logic	on	ok
+branch_facts	off	ok
+branch_facts	on	ok
 byte_array_transmutes	off	ok
 byte_array_transmutes	on	ok
 char_ops	off	ok
@@ -177,6 +179,10 @@ large_array_copy	off	ok
 large_array_copy	on	ok
 loop_break_value	off	ok
 loop_break_value	on	ok
+loop_checks_kept	off	ok
+loop_checks_kept	on	ok
+loop_checks_proved	off	ok
+loop_checks_proved	on	ok
 many_args	off	ok
 many_args	on	ok
 match_int	off	ok

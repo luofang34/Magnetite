@@ -49,6 +49,10 @@
 //! - A local whose address is taken, an argument passed on the stack: bytes of the frame,
 //!   kept in values afterwards where no address that reaches them leaves the function's
 //!   sight (`frame`). Values and block parameters nothing reads are dropped (`prune`).
+//! - A branch the edges into its block settle is a jump, and a value they pin down a
+//!   constant: each block parameter has the range its values lie in, each block the
+//!   comparisons of its parameters that earlier branches made (`known`). An index the
+//!   bound of its loop keeps inside the array is not checked.
 //! - A branch on a comparison with zero, or on the equality of two values, tests the value
 //!   or the exclusive or of the two instead (`branch`).
 //! - Function pointers and trait objects behind `&` and `&mut`, closures among them: a
@@ -94,6 +98,7 @@ mod data;
 mod frame;
 mod indirect;
 mod inline;
+mod known;
 mod mem;
 mod prune;
 use data::StaticData;
@@ -174,6 +179,9 @@ fn callee_shape<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<Cal
 /// factor is always done this way, in at most a shift and an addition per two bits of the
 /// factor, which the helper does not match from its second step on.
 const MAX_WIDE_MUL_STEPS: u32 = 16;
+
+/// Rounds of settling what is known of the values of a function (`known`).
+const KNOWN_ROUNDS: usize = 4;
 
 /// Default size (bytes) of the stack above that memory when `MAGNETITE_STACK_SIZE` is not set.
 const DEFAULT_STACK_SIZE: u32 = 16384;
@@ -989,6 +997,14 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     frame::keep_frames_in_values(&mut functions, &stack);
     for f in &mut functions {
         prune::drop_unread(f);
+        // A branch that went leaves less to know against in the blocks after it.
+        for _ in 0..KNOWN_ROUNDS {
+            if std::env::var_os("MAGNETITE_NO_KNOWN").is_some() || !known::settle(f) {
+                break;
+            }
+            prune::drop_unread(f);
+            inline::join_blocks(f, &mut frame::StackInfo::default());
+        }
         // A condition the last round stopped testing may have been all that read another.
         while branch::test_values(f) {
             prune::drop_unread(f);
