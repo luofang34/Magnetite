@@ -44,6 +44,8 @@
 //! - A local whose address is taken, an argument passed on the stack: bytes of the frame,
 //!   kept in values afterwards where no address that reaches them leaves the function's
 //!   sight (`frame`). Values and block parameters nothing reads are dropped (`prune`).
+//! - A branch on a comparison with zero, or on the equality of two values, tests the value
+//!   or the exclusive or of the two instead (`branch`).
 //! - Function pointers and trait objects behind `&` and `&mut`, closures among them: a
 //!   pointer to a function or to a vtable holds a number, and a call through one goes to a
 //!   generated function that calls the function of the module the number names
@@ -81,6 +83,7 @@ use rustc_middle::ty::{
 };
 use rustc_target::spec::Arch;
 
+mod branch;
 mod data;
 mod frame;
 mod indirect;
@@ -934,7 +937,13 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         &mut func_ret_types,
     );
     frame::keep_frames_in_values(&mut functions, &stack);
-    functions.iter_mut().for_each(prune::drop_unread);
+    for f in &mut functions {
+        prune::drop_unread(f);
+        // A condition the last round stopped testing may have been all that read another.
+        while branch::test_values(f) {
+            prune::drop_unread(f);
+        }
+    }
     let traps = |f: &FunctionV2| f.blocks.iter().any(|b| matches!(b.term, TermV2::Trap));
     let uses_trap = functions.iter().any(traps);
 
