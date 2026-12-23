@@ -2336,6 +2336,24 @@ fn eval_fn(m: &magnetite_ir_v2::ModuleV2, name: &str, args: &[u64]) -> (u64, Vec
 }
 
 #[test]
+fn rustc_bridge_unsize_array_and_reject_unsound_cases() {
+    let packed_src = r#"#![no_std]
+#[repr(packed)]
+pub struct Packed {
+    pub tag: u8,
+    pub val: u32,
+}
+pub fn read_packed(p: &Packed) -> u32 {
+    p.val
+}
+"#;
+    assert!(
+        compile_inline_rust_with_env(packed_src, "2", &[], &[]).is_err(),
+        "#[repr(packed)] structs must be rejected"
+    );
+}
+
+#[test]
 fn rustc_bridge_does_not_hijack_external_crate_methods() {
     let uid = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -2347,6 +2365,13 @@ fn rustc_bridge_does_not_hijack_external_crate_methods() {
         &dep_src,
         r#"#![no_std]
 pub struct Foo(pub u32);
+pub struct Wrap<T>(pub T);
+impl Wrap<u32> {
+    #[inline]
+    pub fn read(&self) -> u32 {
+        self.0.wrapping_add(5)
+    }
+}
 impl Foo {
     #[inline]
     pub fn wrapping_add(a: u32, b: u32) -> u32 {
@@ -2376,7 +2401,11 @@ impl Foo {
     );
 
     let caller_src = r#"#![no_std]
-use dep::Foo;
+use dep::{Foo, Wrap};
+pub fn call_ext_read(x: u32) -> u32 {
+    let w = Wrap(x);
+    w.read()
+}
 pub fn call_ext_wrap(a: u32, b: u32) -> u32 {
     Foo::wrapping_add(a, b)
 }
@@ -2385,5 +2414,6 @@ pub fn call_ext_wrap(a: u32, b: u32) -> u32 {
     let (m, _) =
         compile_inline_rust_with_env(caller_src, "0", &[], &["--extern", &dep_arg]).unwrap();
     let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(eval_fn(&m, "call_ext_read", &[41]).0, 46);
     assert_eq!(eval_fn(&m, "call_ext_wrap", &[1, 2]).0, 13);
 }
