@@ -8,6 +8,7 @@
 //! untrusted lowering in `rustc_codegen_magnetite`.
 
 pub mod clif;
+pub mod e2e;
 pub mod exec;
 pub mod interp;
 pub mod kernels;

@@ -1,5 +1,7 @@
 //! Execute a function of a loadable image on Unicorn, counting executed instructions.
 
+use std::collections::BTreeMap;
+
 use magnetite_ir_v2::IntTy;
 use unicorn_engine::unicorn_const::{Arch, Mode, Prot};
 use unicorn_engine::{RegisterARM64, RegisterRISCV, Unicorn};
@@ -56,6 +58,8 @@ struct Progress {
     insns: u64,
     last_pc: u64,
     trapped: bool,
+    /// Instructions per starting address of the counted runs, when asked for.
+    profile: Option<BTreeMap<u64, u64>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +136,53 @@ pub fn run_counting(
     init_mem: &[u8],
     counter: Counter,
 ) -> Result<RunResult, RunError> {
+    run_on_unicorn(image, func, arg_tys, ret_ty, args, init_mem, counter, None)
+        .map(|(result, _)| result)
+}
+
+/// `run`, and the instructions executed in each function of the image: `entries[i]` up to
+/// the next entry above it.
+pub fn run_profiled(
+    image: &Image,
+    func: usize,
+    arg_tys: &[IntTy],
+    ret_ty: IntTy,
+    args: &[u64],
+    init_mem: &[u8],
+) -> Result<(RunResult, Vec<u64>), RunError> {
+    let (result, blocks) = run_on_unicorn(
+        image,
+        func,
+        arg_tys,
+        ret_ty,
+        args,
+        init_mem,
+        Counter::Blocks,
+        Some(BTreeMap::new()),
+    )?;
+    let mut starts: Vec<(u64, usize)> = image.entries.iter().copied().zip(0..).collect();
+    starts.sort_unstable();
+    let mut per_func = vec![0u64; image.entries.len()];
+    for (pc, insns) in blocks {
+        let after = starts.partition_point(|&(start, _)| start <= pc);
+        if let Some(&(_, func)) = after.checked_sub(1).and_then(|i| starts.get(i)) {
+            per_func[func] += insns;
+        }
+    }
+    Ok((result, per_func))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_on_unicorn(
+    image: &Image,
+    func: usize,
+    arg_tys: &[IntTy],
+    ret_ty: IntTy,
+    args: &[u64],
+    init_mem: &[u8],
+    counter: Counter,
+    profile: Option<BTreeMap<u64, u64>>,
+) -> Result<(RunResult, BTreeMap<u64, u64>), RunError> {
     let (arch, mode) = match image.target {
         Target::AArch64 => (Arch::ARM64, Mode::LITTLE_ENDIAN),
         Target::Rv32i => (Arch::RISCV, Mode::RISCV32),
@@ -140,7 +191,11 @@ pub fn run_counting(
         let what = what.to_string();
         move |err| format!("unicorn {what}: {err:?}")
     };
-    let mut uc = Unicorn::new_with_data(arch, mode, Progress::default()).map_err(e("init"))?;
+    let progress = Progress {
+        profile,
+        ..Progress::default()
+    };
+    let mut uc = Unicorn::new_with_data(arch, mode, progress).map_err(e("init"))?;
 
     // Segments of one image may share a page: map the union of their page ranges once.
     let mut ranges: Vec<(u64, u64)> = image
@@ -223,6 +278,9 @@ pub fn run_counting(
         p.trapped = insns == 1 && p.insns > 0 && p.last_pc == pc;
         p.last_pc = pc;
         p.insns += insns;
+        if let Some(profile) = &mut p.profile {
+            *profile.entry(pc).or_default() += insns;
+        }
         if p.trapped || p.insns > MAX_INSNS {
             let _ = uc.emu_stop();
         }
@@ -273,9 +331,12 @@ pub fn run_counting(
     } else {
         Vec::new()
     };
-    Ok(RunResult {
+    let insns = uc.get_data().insns;
+    let profile = uc.get_data_mut().profile.take().unwrap_or_default();
+    let result = RunResult {
         value: value & ret_ty.mask(),
         mem,
-        insns: uc.get_data().insns,
-    })
+        insns,
+    };
+    Ok((result, profile))
 }

@@ -2,16 +2,20 @@
 //! Magnetite's `MiniIR v2` backends and Cranelift / LLVM on the kernel corpus, and the Rust
 //! features `rustc_codegen_magnetite` compiles correctly out of the probe corpus.
 //!
-//!   magnetite-bench            print the gap summary, compile times and parity count
+//!   magnetite-bench            print the gap summaries, compile times and parity count
 //!   magnetite-bench --table    print the deterministic measurement table
 //!   magnetite-bench --parity   print the Rust-feature parity table
 //!   magnetite-bench --parity S the same, for the probes whose name contains S
-//!   magnetite-bench --bless    rewrite `artifacts/v2_bench_gap.tsv` and `artifacts/v2_rust_parity.tsv`
+//!   magnetite-bench --e2e      print what each probe costs under Magnetite and under rustc's LLVM
+//!   magnetite-bench --e2e S    the same, for the probes whose name contains S
+//!   magnetite-bench --profile S print the instructions each probe named like S executes, by function
+//!   magnetite-bench --bless    rewrite `artifacts/v2_bench_gap.tsv`, `v2_rust_parity.tsv` and `v2_rust_e2e.tsv`
 //!   magnetite-bench --emit DIR write every backend's code as `DIR/<kernel>.<target>.<backend>.s`
 
 use std::path::Path;
 use std::process::Command;
 
+use magnetite_bench::e2e::{measure_e2e, profile_probes, RUSTC_LLVM};
 use magnetite_bench::kernels::{lower_kernel, CORPUS};
 use magnetite_bench::measure::{
     build_all, geomean_ratio, measure_kernel, render_rows, Row, TimeRow,
@@ -98,6 +102,29 @@ fn main() {
         let _ = std::fs::remove_dir_all(&work);
         return;
     }
+    if mode.as_deref() == Some("--e2e") {
+        let filter = std::env::args().nth(2).unwrap_or_default();
+        let rows = measure_e2e(&work.join("e2e"), &filter).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        });
+        print!("{}", render_rows(&rows));
+        let _ = std::fs::remove_dir_all(&work);
+        return;
+    }
+    if mode.as_deref() == Some("--profile") {
+        let filter = std::env::args().nth(2).unwrap_or_default();
+        let result = profile_probes(&work.join("profile"), &filter);
+        let _ = std::fs::remove_dir_all(&work);
+        match result {
+            Ok(table) => print!("{table}"),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if mode.as_deref() == Some("--emit") {
         let dir = std::env::args().nth(2).expect("--emit needs a directory");
         let result = emit_listings(Path::new(&dir), &work);
@@ -123,9 +150,15 @@ fn main() {
         }
     }
     let table = render_rows(&rows);
-    let parity = match mode.as_deref() {
-        None | Some("--bless") => parity_or_exit(&work),
-        _ => Vec::new(),
+    let (parity, e2e) = match mode.as_deref() {
+        None | Some("--bless") => {
+            let e2e = measure_e2e(&work.join("e2e"), "").unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            (parity_or_exit(&work), e2e)
+        }
+        _ => (Vec::new(), Vec::new()),
     };
     let _ = std::fs::remove_dir_all(&work);
 
@@ -135,6 +168,7 @@ fn main() {
             for (name, text) in [
                 ("artifacts/v2_bench_gap.tsv", &table),
                 ("artifacts/v2_rust_parity.tsv", &render_parity(&parity)),
+                ("artifacts/v2_rust_e2e.tsv", &render_rows(&e2e)),
             ] {
                 let path = repo_root().join(name);
                 std::fs::write(&path, text).expect("write baseline");
@@ -166,6 +200,21 @@ fn main() {
                         "  {target:8} vs {other:16} executed instructions {insns:5.2}x   code size {size:5.2}x"
                     );
                 }
+            }
+            let probes = e2e
+                .iter()
+                .filter(|r| r.metric == "size" && r.backend == "magnetite");
+            println!(
+                "\nRust source to RV32I, Magnetite / rustc's own backend, geometric mean over {} probes",
+                probes.count()
+            );
+            for (other, _) in RUSTC_LLVM {
+                let insns = geomean_ratio(&e2e, "insns", "rv32i", other).unwrap_or(f64::NAN);
+                let size = geomean_ratio(&e2e, "size", "rv32i", other).unwrap_or(f64::NAN);
+                println!(
+                    "  {:8} vs {other:16} executed instructions {insns:5.2}x   code size {size:5.2}x",
+                    "rv32i"
+                );
             }
             println!("\nCompile time per kernel file (one run, microseconds)");
             println!(

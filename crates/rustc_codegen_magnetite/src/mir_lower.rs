@@ -69,6 +69,7 @@ use rustc_target::spec::Arch;
 
 mod data;
 mod mem;
+mod merge;
 use data::StaticData;
 use mem::{FramePlan, MemAddr};
 
@@ -106,6 +107,10 @@ fn arg_leaf_tys<'tcx>(tcx: TyCtxt<'tcx>, args: impl Iterator<Item = Ty<'tcx>>) -
     }
     tys
 }
+
+/// The most shifted copies of one factor that stand in for a multiplication by a known
+/// factor: past it, the call of the helper is the shorter code.
+const MAX_MUL_COPIES: usize = 8;
 
 /// Default size (bytes) of the stack above that memory when `MAGNETITE_STACK_SIZE` is not set.
 const DEFAULT_STACK_SIZE: u32 = 16384;
@@ -646,9 +651,15 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         lowered.push(Some(lowered_fn));
     }
     let (helper_functions, helper_names, helper_params, helper_rets) = helpers.finish();
+    let helpers_trap = helper_functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .any(|b| matches!(b.term, TermV2::Trap));
     let data = module_ctx.data.into_inner();
-    let visible_fn =
-        |idx: usize| fns[idx].2.def_id().as_local().is_some_and(|id| visible.is_reachable(id));
+    let visible_fn = |idx: usize| {
+        let local = fns[idx].2.def_id().as_local();
+        local.is_some_and(|id| visible.is_reachable(id))
+    };
 
     // Which functions reach static data, through the calls they make.
     let callees_of = |f: &LoweredFn| -> Vec<usize> {
@@ -680,6 +691,8 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     // the bodies of the public functions that call it first.
     let data_init = (!data.is_empty()).then(|| (fns.len() + helper_functions.len()) as u32);
     let mut moved: Vec<(String, LoweredFn)> = Vec::new();
+    // Each wrapper made here, and the body it calls.
+    let mut wrappers: Vec<(usize, usize)> = Vec::new();
     for idx in 0..own_fns {
         let (inner, stack) = match wrapped[idx] {
             Some(inner) => (inner as usize, Some(stack_top)),
@@ -701,6 +714,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
                 let wrapper = entry_wrapper(&fns[idx].0, body_idx as u32, &body, None, data_init);
                 moved.push((name, body));
                 lowered[idx] = Some(wrapper);
+                wrappers.push((idx, body_idx));
                 continue;
             }
             None => continue,
@@ -715,6 +729,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         }
         let init = data_init.filter(|_| reaches_data[inner]);
         lowered[idx] = Some(entry_wrapper(&fns[idx].0, inner as u32, inner_fn, stack, init));
+        wrappers.push((idx, inner));
     }
 
     let mut functions = Vec::with_capacity(fns.len());
@@ -754,6 +769,14 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         func_ret_types.push(body.ret_ty);
     }
 
+    merge::fold_wrappers(
+        &wrappers,
+        &mut functions,
+        &mut func_names,
+        &mut func_param_types,
+        &mut func_ret_types,
+    );
+
     let mem_size = if !data.is_empty() {
         data.end()
     } else if uses_stack {
@@ -766,7 +789,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         0
     };
 
-    let feature_flags = if uses_trap {
+    let feature_flags = if uses_trap || helpers_trap {
         MINI_IR_V2_FEATURE_TRAP
     } else {
         0
@@ -1327,10 +1350,106 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         rhs: u32,
         instrs: &mut Vec<InstrV2>,
     ) -> u32 {
+        for (val, known) in [(lhs, rhs), (rhs, lhs)] {
+            if let Some(factor) = self.consts[known as usize] {
+                if let Some(product) = self.emit_mul_const(op_ty, val, factor, instrs) {
+                    return product;
+                }
+            }
+        }
         // Multiplication modulo 2^N has identical bit patterns for signed and
         // unsigned operands, so one unsigned helper serves both.
         let result = self.emit_unsigned_arith(ArithKind::Mul, op_ty, lhs, rhs, instrs);
         self.emit_cast(instrs, result, unsigned_for(op_ty), op_ty, false)
+    }
+
+    /// `val * factor` as shifted copies of `val` added and subtracted, where few are needed.
+    fn emit_mul_const(
+        &mut self,
+        op_ty: IntTy,
+        val: u32,
+        factor: u64,
+        instrs: &mut Vec<InstrV2>,
+    ) -> Option<u32> {
+        let ty = unsigned_for(op_ty);
+        let bits = u64::from(ty.bit_width());
+        // Signed binary digits, lowest first: a run of ones is the copy above it less the
+        // copy at its foot. What is carried past the width is a multiple of `2^width`.
+        let mut copies: Vec<(u64, bool)> = Vec::new();
+        let mut rest = u128::from(factor & ty.mask());
+        for shift in 0..bits {
+            if rest & 1 == 1 {
+                let subtracted = rest & 3 == 3;
+                copies.push((shift, subtracted));
+                rest = if subtracted { rest + 1 } else { rest - 1 };
+            }
+            rest >>= 1;
+        }
+        if copies.len() > MAX_MUL_COPIES {
+            return None;
+        }
+        // An added copy first, so that only a factor without one starts from zero.
+        copies.sort_by_key(|&(_, subtracted)| subtracted);
+        let val = self.emit_cast(instrs, val, op_ty, ty, false);
+        let mut sum = None;
+        for (shift, subtracted) in copies {
+            let copy = match shift {
+                0 => val,
+                _ => self.emit_binary_const(instrs, BinOpV2::Shl, ty, val, shift),
+            };
+            sum = Some(match (sum, subtracted) {
+                (None, false) => copy,
+                (None, true) => {
+                    let zero = self.emit_const(instrs, ty, 0);
+                    self.emit_binary(instrs, BinOpV2::Sub, ty, zero, copy)
+                }
+                (Some(sum), false) => self.emit_binary(instrs, BinOpV2::Add, ty, sum, copy),
+                (Some(sum), true) => self.emit_binary(instrs, BinOpV2::Sub, ty, sum, copy),
+            });
+        }
+        let product = match sum {
+            Some(product) => product,
+            None => self.emit_const(instrs, ty, 0),
+        };
+        Some(self.emit_cast(instrs, product, ty, op_ty, false))
+    }
+
+    /// `lhs / 2^shift` or `lhs % 2^shift`, for a `2^shift` that `op_ty` holds as a positive
+    /// value.
+    fn emit_div_rem_pow2(
+        &mut self,
+        remainder: bool,
+        op_ty: IntTy,
+        lhs: u32,
+        shift: u64,
+        instrs: &mut Vec<InstrV2>,
+    ) -> u32 {
+        let low_bits = (1u64 << shift) - 1;
+        if shift == 0 {
+            return match remainder {
+                true => self.emit_const(instrs, op_ty, 0),
+                false => lhs,
+            };
+        }
+        if !op_ty.is_signed() {
+            return if remainder {
+                self.emit_binary_const(instrs, BinOpV2::And, op_ty, lhs, low_bits)
+            } else {
+                self.emit_binary_const(instrs, BinOpV2::ShrU, op_ty, lhs, shift)
+            };
+        }
+        // Truncation rounds toward zero and a shift rounds down: a negative dividend is
+        // first raised by `2^shift - 1`.
+        let bits = u64::from(op_ty.bit_width());
+        let sign = self.emit_binary_const(instrs, BinOpV2::ShrS, op_ty, lhs, bits - 1);
+        let raise = self.emit_binary_const(instrs, BinOpV2::ShrU, op_ty, sign, bits - shift);
+        let raised = self.emit_binary(instrs, BinOpV2::Add, op_ty, lhs, raise);
+        if remainder {
+            let whole = self.emit_binary_const(instrs, BinOpV2::And, op_ty, raised, !low_bits);
+            self.emit_binary(instrs, BinOpV2::Sub, op_ty, lhs, whole)
+        } else {
+            self.emit_binary_const(instrs, BinOpV2::ShrS, op_ty, raised, shift)
+        }
     }
 
     fn emit_div_rem(
@@ -1341,6 +1460,13 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         rhs: u32,
         instrs: &mut Vec<InstrV2>,
     ) -> u32 {
+        if let Some(divisor) = self.consts[rhs as usize].filter(|d| d.is_power_of_two()) {
+            // The top bit alone is the least value of a signed type, not a power of two.
+            let shift = u64::from(divisor.trailing_zeros());
+            if !op_ty.is_signed() || shift + 1 < u64::from(op_ty.bit_width()) {
+                return self.emit_div_rem_pow2(remainder, op_ty, lhs, shift, instrs);
+            }
+        }
         let kind = if remainder {
             ArithKind::URem
         } else {
