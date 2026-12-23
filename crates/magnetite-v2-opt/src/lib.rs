@@ -1,6 +1,8 @@
 mod aarch64_codegen;
 pub mod aarch64_regalloc;
 pub mod ir_passes;
+mod layout;
+mod rv32i_codegen;
 pub mod rv32i_regalloc;
 pub mod wasm_codegen;
 

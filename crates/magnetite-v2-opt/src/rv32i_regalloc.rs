@@ -26,13 +26,13 @@ impl Default for CodegenOpts {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum AtomLoc {
+pub(crate) enum AtomLoc {
     Reg(u8),
     Spill(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AtomSrc {
+pub(crate) enum AtomSrc {
     Loc(AtomLoc),
     Imm(u32),
 }
@@ -57,7 +57,7 @@ struct Patch {
     kind: PatchKind,
 }
 
-fn fits_simm12(v: u32) -> bool {
+pub(crate) fn fits_simm12(v: u32) -> bool {
     let s = v as i32;
     (-2048..=2047).contains(&s)
 }
@@ -66,7 +66,7 @@ fn imm12_of(v: u32) -> u32 {
     v & 0xFFF
 }
 
-fn emit_const32(out: &mut Vec<Rv32iInstr>, rd: u8, val: u32, peephole: bool) {
+pub(crate) fn emit_const32(out: &mut Vec<Rv32iInstr>, rd: u8, val: u32, peephole: bool) {
     if rd == REG_ZERO {
         return;
     }
@@ -135,7 +135,7 @@ fn emit_store_atom(out: &mut Vec<Rv32iInstr>, dst: AtomLoc, src_reg: u8) {
 
 /// Emit parallel assignments `dst[i] <- src[i]` cleanly, resolving arbitrary register/spill
 /// permutations and cycles using dedicated scratch registers `t5` and `t6`.
-fn emit_parallel_moves(
+pub(crate) fn emit_parallel_moves(
     out: &mut Vec<Rv32iInstr>,
     moves: &[(AtomSrc, AtomLoc)],
     peephole: bool,
@@ -1572,6 +1572,9 @@ fn emit_shrs64(
 /// Emit untrusted register-allocated + peephole-optimized RV32I machine code and its
 /// verification witness (`Rv32iPlan`) for a valid `MiniIR v2` module.
 pub fn codegen_rv32i_v2(m: &ModuleV2, opts: CodegenOpts) -> Result<(Rv32iPlan, Vec<u8>), String> {
+    if opts.enable_regalloc && opts.enable_peephole {
+        return crate::rv32i_codegen::codegen_module(m);
+    }
     let has_mem = m.mem_size > 0;
     let mut prog: Vec<Rv32iInstr> = Vec::new();
     let mut patches: Vec<Patch> = Vec::new();

@@ -10,19 +10,19 @@
   "verification_mode": "two-gate-translation-validation (Gate 1 validate_ir_opt + Gate 2 validate_rv32i_v2)",
   "input_ir_sha256": "aa5092c87139f8f26470a133364955ce7dc60c1ab673f4fbd762fa8f6a8ceccf",
   "opt_ir_sha256": "aa5092c87139f8f26470a133364955ce7dc60c1ab673f4fbd762fa8f6a8ceccf",
-  "code_sha256": "163f04789b067492a99fb67009eaa2a15e306c85351faae1a28759792db4edf6",
-  "code_byte_len": 240,
-  "instr_count": 60,
+  "code_sha256": "4bd76d1262acd6e1febfda03ba92f275dfcdd7f90063dedc75e3d6d17af953bd",
+  "code_byte_len": 144,
+  "instr_count": 36,
   "orig_ir_instrs": 10,
   "opt_ir_instrs": 10,
   "stack_bound": "static",
-  "static_peak_stack_bytes": 32,
-  "max_frame_bytes": 32,
+  "static_peak_stack_bytes": 16,
+  "max_frame_bytes": 16,
   "elf_type": "ET_REL (linkable RV32I ELF32 relocatable object exporting all function symbols; requires caller/startup harness)",
-  "elf_sha256": "f878c3d197e370d0a4fce77ac5c7cb5958e99888448f46e981d4cb47abd8e88b",
-  "elf_byte_len": 588,
+  "elf_sha256": "a3a9abb7af59e51ba5537993752bb9227f3694dbc21ee08efc93f4fd523ea57c",
+  "elf_byte_len": 492,
   "functions": [
-    { "index": 0, "name": "u64_mem_mix", "entry_pc_offset": 0, "frame_bytes": 32, "spill_slots": 0, "saved_regs": [8, 9, 18, 19, 27] }
+    { "index": 0, "name": "u64_mem_mix", "entry_pc_offset": 0, "frame_bytes": 16, "spill_slots": 0, "saved_regs": [27] }
   ],
   "branch_trace": [],
   "post_processing": "none (direct verified RV32I machine-code bytes; ELF wrapper carries verbatim .text)"

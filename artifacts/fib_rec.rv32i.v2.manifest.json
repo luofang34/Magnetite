@@ -10,22 +10,22 @@
   "verification_mode": "two-gate-translation-validation (Gate 1 validate_ir_opt + Gate 2 validate_rv32i_v2)",
   "input_ir_sha256": "a7385a94c869e4d436e0ed5d6d104f1f667c02082b4d97e8b5f12e0a7c45d971",
   "opt_ir_sha256": "a7385a94c869e4d436e0ed5d6d104f1f667c02082b4d97e8b5f12e0a7c45d971",
-  "code_sha256": "81ddc47cda1c7ec0e9dc44d1f9c11c730b23d059c74192809cf5261e41940235",
-  "code_byte_len": 128,
-  "instr_count": 32,
+  "code_sha256": "513444f902e7a978af8e6578f2bb531a8f9f563b70c4c4283e794a94db16ee0b",
+  "code_byte_len": 88,
+  "instr_count": 22,
   "orig_ir_instrs": 9,
   "opt_ir_instrs": 9,
   "stack_bound": "call-depth × 16 bytes",
   "static_peak_stack_bytes": null,
   "max_frame_bytes": 16,
   "elf_type": "ET_REL (linkable RV32I ELF32 relocatable object exporting all function symbols; requires caller/startup harness)",
-  "elf_sha256": "530122c87757932009b7215abfa155c5d413952109aca3896d9f57b1b3c69648",
-  "elf_byte_len": 472,
+  "elf_sha256": "b01c723f0843fd829cd1e3db7886b50a6d685b8839a07e75d2fd6d7a2ec31b08",
+  "elf_byte_len": 432,
   "functions": [
-    { "index": 0, "name": "fib_rec", "entry_pc_offset": 0, "frame_bytes": 16, "spill_slots": 0, "saved_regs": [8, 9, 18] }
+    { "index": 0, "name": "fib_rec", "entry_pc_offset": 0, "frame_bytes": 16, "spill_slots": 0, "saved_regs": [8] }
   ],
   "branch_trace": [
-    { "func_idx": 0, "orig_block": 0, "kind": "emitted", "opt_block": 0, "branch_pc_offset": 28, "opcode": "bne", "cond_reg": 5, "then_edge_pc_offset": 36, "else_edge_pc_offset": 32, "then_block_pc_offset": 36, "else_block_pc_offset": 64 }
+    { "func_idx": 0, "orig_block": 0, "kind": "emitted", "opt_block": 0, "branch_pc_offset": 16, "opcode": "bne", "cond_reg": 5, "then_edge_pc_offset": 28, "else_edge_pc_offset": 20, "then_block_pc_offset": 28, "else_block_pc_offset": 44 }
   ],
   "post_processing": "none (direct verified RV32I machine-code bytes; ELF wrapper carries verbatim .text)"
 }
