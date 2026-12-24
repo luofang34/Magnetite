@@ -7,7 +7,7 @@
 //! value they pin down a constant: an index checked against the bound of the loop that
 //! counts it is not checked again against the array it indexes.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use super::helper::{self, Helper};
 use super::inline;
@@ -684,7 +684,7 @@ impl Reached {
             if now == was {
                 continue;
             }
-            known.grown[k] = known.grown[k].saturating_add(1);
+            known.grown[k] = known.grown[k].saturating_add(u8::from(widen));
             if widen && known.grown[k] > WIDEN_AFTER {
                 if now.lo < was.lo {
                     now.lo = 0;
@@ -714,10 +714,7 @@ fn entries(f: &FunctionV2, addresses: &[u32]) -> Option<Vec<Option<Entry>>> {
         let ty = |&param: &u32| f.value_types[param as usize];
         block.params.iter().map(ty).collect()
     };
-    let mut heads = vec![false; f.blocks.len()];
-    for (_, head) in back_edges(f) {
-        heads[head] = true;
-    }
+    let back: HashSet<(usize, usize)> = back_edges(f).into_iter().collect();
     let mut known: Vec<Option<Reached>> = vec![None; f.blocks.len()];
     let params = tys(f.blocks.first()?);
     known[0] = Some(Reached {
@@ -748,7 +745,10 @@ fn entries(f: &FunctionV2, addresses: &[u32]) -> Option<Vec<Option<Entry>>> {
             let from = (b, cond.is_none_or(|(_, taken)| taken));
             let target = target as usize;
             let changed = match &mut known[target] {
-                Some(reached) => reached.join(from, edge, &tys(&f.blocks[target]), heads[target]),
+                Some(reached) => {
+                    let widen = back.contains(&(b, target));
+                    reached.join(from, edge, &tys(&f.blocks[target]), widen)
+                }
                 unreached => {
                     let brought = BTreeMap::from([(from, edge.facts.clone())]);
                     *unreached = Some(Reached {
@@ -1180,6 +1180,46 @@ mod tests {
         b.ret(done, at_end[0]);
         let after = settled_module(&b.module());
         assert_eq!((branches(&after), traps(&after)), (1, 0));
+    }
+
+    /// A loop in a loop starts from what the outer loop counts, whose range is still
+    /// growing when the inner loop is first reached: that growth is not the inner
+    /// loop's own, and does not cost it the bound.
+    #[test]
+    fn a_loop_in_a_loop_keeps_the_bound_it_starts_from() {
+        // `for i in 1..24 { let mut j = i; while j > 0 { check(j - 1 < 24); acc += j - 1; j -= 1 } }`
+        let mut b = Build::new();
+        let (entry, params) = b.block(1);
+        let (outer, at_outer) = b.block(2);
+        let (before, at_before) = b.block(2);
+        let (inner, at_inner) = b.block(3);
+        let (body, in_body) = b.block(3);
+        let (rest, in_rest) = b.block(3);
+        let (after, at_after) = b.block(2);
+        let (done, at_end) = b.block(1);
+        let (trap, _) = b.block(0);
+        let first = b.konst(entry, 1);
+        b.jump(entry, outer, &[first, params[0]]);
+        let more = b.op_const(outer, BinOpV2::LtU, at_outer[0], 24);
+        b.branch(outer, more, (before, &at_outer), (done, &at_outer[1..]));
+        let next = b.op_const(before, BinOpV2::Add, at_before[0], 1);
+        b.jump(before, inner, &[at_before[0], at_before[1], next]);
+        let any = b.op_const(inner, BinOpV2::GtU, at_inner[0], 0);
+        b.branch(inner, any, (body, &at_inner), (after, &at_inner[1..]));
+        let index = b.op_const(body, BinOpV2::Sub, in_body[0], 1);
+        let inside = b.op_const(body, BinOpV2::LtU, index, 24);
+        b.branch(
+            body,
+            inside,
+            (rest, &[index, in_body[1], in_body[2]]),
+            (trap, &[]),
+        );
+        let acc = b.op(rest, BinOpV2::Add, in_rest[1], in_rest[0]);
+        b.jump(rest, inner, &[in_rest[0], acc, in_rest[2]]);
+        b.jump(after, outer, &[at_after[1], at_after[0]]);
+        b.ret(done, at_end[0]);
+        let after = settled_module(&b.module());
+        assert_eq!((branches(&after), traps(&after)), (2, 0));
     }
 
     #[test]
