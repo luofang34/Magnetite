@@ -64,6 +64,16 @@ impl StaticData {
         }
     }
 
+    /// Data of `bytes` at `base`.
+    #[cfg(test)]
+    pub fn holding(base: u32, bytes: &[u8]) -> Self {
+        StaticData {
+            base,
+            bytes: bytes.to_vec(),
+            placed: HashMap::new(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
@@ -71,6 +81,17 @@ impl StaticData {
     /// The first address past the data, a multiple of 8.
     pub fn end(&self) -> u32 {
         self.base + self.bytes.len().next_multiple_of(8) as u32
+    }
+
+    /// What a load of `width` at `addr` finds, before it is extended: the data holds all
+    /// its bytes, which nothing but `init_fn` writes.
+    pub fn read(&self, addr: u32, width: MemWidth) -> Option<u64> {
+        let len = width.bits() as usize / 8;
+        let start = addr.checked_sub(self.base)? as usize;
+        let bytes = self.bytes.get(start..start.checked_add(len)?)?;
+        let mut le = [0u8; 8];
+        le[..len].copy_from_slice(bytes);
+        (start % len == 0).then_some(u64::from_le_bytes(le))
     }
 
     /// `len` bytes of allocation `id` from `offset`, each pointer among them replaced by the

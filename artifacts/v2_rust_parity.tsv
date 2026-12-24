@@ -279,6 +279,8 @@ stack_args	off	ok
 stack_args	on	ok
 stack_recursion	off	ok
 stack_recursion	on	ok
+static_fields_known	off	ok
+static_fields_known	on	ok
 static_large_table	off	ok
 static_large_table	on	ok
 static_mut_counter	off	unsupported: static `SCRATCH` can change, which needs memory kept between calls

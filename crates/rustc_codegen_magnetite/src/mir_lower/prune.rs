@@ -187,10 +187,88 @@ fn drop(f: &mut FunctionV2) {
     }
 }
 
+/// Takes the stores out of `functions` if none of them loads: memory that is theirs alone
+/// is then never read. Whether it did.
+pub(super) fn drop_stores_never_loaded(functions: &mut [FunctionV2]) -> bool {
+    let loads = |f: &FunctionV2| {
+        let mut instrs = f.blocks.iter().flat_map(|b| &b.instrs);
+        instrs.any(|instr| matches!(instr, InstrV2::Load { .. }))
+    };
+    if functions.iter().any(loads) {
+        return false;
+    }
+    for f in functions {
+        for block in &mut f.blocks {
+            let stores = |instr: &InstrV2| matches!(instr, InstrV2::Store { .. });
+            block.instrs.retain(|instr| !stores(instr));
+        }
+        drop_unread(f);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use magnetite_ir_v2::{BinOpV2, BlockV2, IntTy};
+    use magnetite_ir_v2::{BinOpV2, BlockV2, IntTy, MemWidth};
+
+    /// `f(a)`: stores `a` at 8 and returns it, or the word at 8 if `loads`.
+    fn storing(loads: bool) -> FunctionV2 {
+        let width = MemWidth::Word;
+        let mut instrs = vec![
+            InstrV2::Const {
+                dst: 1,
+                ty: IntTy::U32,
+                val: 8,
+            },
+            InstrV2::Store {
+                width,
+                addr: 1,
+                val: 0,
+            },
+        ];
+        if loads {
+            instrs.push(InstrV2::Load {
+                dst: 2,
+                width,
+                signed: false,
+                dst_ty: IntTy::U32,
+                addr: 1,
+            });
+        }
+        let entry = BlockV2 {
+            params: vec![0],
+            instrs,
+            term: TermV2::Return {
+                val: if loads { 2 } else { 0 },
+            },
+        };
+        FunctionV2 {
+            name: b"f".to_vec(),
+            value_types: vec![IntTy::U32; 3],
+            param_count: 1,
+            ret_ty: IntTy::U32,
+            blocks: vec![entry],
+        }
+    }
+
+    #[test]
+    fn stores_go_only_where_no_function_loads() {
+        let stores = |functions: &[FunctionV2]| {
+            let instrs = functions.iter().flat_map(|f| &f.blocks[0].instrs);
+            instrs
+                .filter(|instr| matches!(instr, InstrV2::Store { .. }))
+                .count()
+        };
+        let mut none_loads = [storing(false), storing(false)];
+        assert!(drop_stores_never_loaded(&mut none_loads));
+        assert_eq!(stores(&none_loads), 0);
+        // The address went with the store that read it.
+        assert!(none_loads[0].blocks[0].instrs.is_empty());
+        let mut one_loads = [storing(false), storing(true)];
+        assert!(!drop_stores_never_loaded(&mut one_loads));
+        assert_eq!(stores(&one_loads), 2);
+    }
 
     #[test]
     fn a_parameter_only_handed_on_goes_with_what_fed_it() {

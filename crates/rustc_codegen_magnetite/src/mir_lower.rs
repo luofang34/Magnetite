@@ -76,7 +76,10 @@
 //!   (`indirect`). A cast from one trait object to another is not supported.
 //! - String literals, promoted constants and statics that cannot change: they are in linear
 //!   memory above the stack, written at each call of a public function that can reach them
-//!   (`data`). So is a local in memory that is one constant and that nothing writes.
+//!   (`data`). So is a local in memory that is one constant and that nothing writes. A
+//!   load of them at an address that is one constant is the constant they hold (`known`),
+//!   and a module left with no load at all, in memory the caller did not give it, stores
+//!   nothing (`prune`).
 //! - Any unsupported construct (floats, 128-bit integers, statics that can change, heap
 //!   allocation, unwinding, FFI calls, functions of `core` whose MIR is not shipped, etc.)
 //!   fails compilation cleanly with a descriptive diagnostic rather than silently
@@ -1040,7 +1043,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
                     let sps: Vec<u32> = info.root.iter().chain(&info.taken).copied().collect();
                     prune::drop_unread(f);
                     for _ in 0..KNOWN_ROUNDS {
-                        if !known::settle(f, &helpers, &sps) {
+                        if !known::settle(f, &helpers, &sps, &data) {
                             break;
                         }
                         prune::drop_unread(f);
@@ -1059,7 +1062,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
             prune::drop_unread(f);
             // A branch that went leaves less to know against in the blocks after it.
             for _ in 0..KNOWN_ROUNDS {
-                if !known::settle(f, &helpers, &[]) {
+                if !known::settle(f, &helpers, &[], &data) {
                     break;
                 }
                 prune::drop_unread(f);
@@ -1082,6 +1085,11 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     }
     let traps = |f: &FunctionV2| f.blocks.iter().any(|b| matches!(b.term, TermV2::Trap));
     let uses_trap = functions.iter().any(traps);
+
+    // Memory the caller gave may be read by the caller.
+    if caller_mem.is_none() {
+        prune::drop_stores_never_loaded(&mut functions);
+    }
 
     // A module whose code reads and writes no memory is given none, and its functions then
     // neither take nor keep the memory's base.

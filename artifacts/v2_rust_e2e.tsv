@@ -32,7 +32,7 @@ insns	app_sha256_block	rv32i	rustc-llvm-O3	314944
 insns	app_siphash	rv32i	magnetite	68084
 insns	app_siphash	rv32i	rustc-llvm-O0	306824
 insns	app_siphash	rv32i	rustc-llvm-O3	31022
-insns	app_sort_search	rv32i	magnetite	240950
+insns	app_sort_search	rv32i	magnetite	238902
 insns	app_sort_search	rv32i	rustc-llvm-O0	759461
 insns	app_sort_search	rv32i	rustc-llvm-O3	102270
 insns	app_tokenizer	rv32i	magnetite	86311
@@ -131,7 +131,7 @@ insns	cmp_ordering	rv32i	rustc-llvm-O3	2432
 insns	const_aggregates	rv32i	magnetite	2857
 insns	const_aggregates	rv32i	rustc-llvm-O0	4706
 insns	const_aggregates	rv32i	rustc-llvm-O3	1988
-insns	const_local_table	rv32i	magnetite	53752
+insns	const_local_table	rv32i	magnetite	53496
 insns	const_local_table	rv32i	rustc-llvm-O0	307383
 insns	const_local_table	rv32i	rustc-llvm-O3	179575
 insns	div_const_signed	rv32i	magnetite	593876
@@ -386,7 +386,7 @@ insns	saturating_signed	rv32i	rustc-llvm-O3	3610
 insns	signed_div	rv32i	magnetite	12539
 insns	signed_div	rv32i	rustc-llvm-O0	13558
 insns	signed_div	rv32i	rustc-llvm-O3	11090
-insns	size_of_val	rv32i	magnetite	1408
+insns	size_of_val	rv32i	magnetite	704
 insns	size_of_val	rv32i	rustc-llvm-O0	5760
 insns	size_of_val	rv32i	rustc-llvm-O3	384
 insns	slice_mut_param	rv32i	magnetite	11040
@@ -410,10 +410,13 @@ insns	stack_args	rv32i	rustc-llvm-O3	105244
 insns	stack_recursion	rv32i	magnetite	21702
 insns	stack_recursion	rv32i	rustc-llvm-O0	33765
 insns	stack_recursion	rv32i	rustc-llvm-O3	32402
+insns	static_fields_known	rv32i	magnetite	1344
+insns	static_fields_known	rv32i	rustc-llvm-O0	14707
+insns	static_fields_known	rv32i	rustc-llvm-O3	1024
 insns	static_large_table	rv32i	magnetite	677632
 insns	static_large_table	rv32i	rustc-llvm-O0	1010419
 insns	static_large_table	rv32i	rustc-llvm-O3	198643
-insns	static_strings	rv32i	magnetite	23066
+insns	static_strings	rv32i	magnetite	23130
 insns	static_strings	rv32i	rustc-llvm-O0	81101
 insns	static_strings	rv32i	rustc-llvm-O3	21767
 insns	static_struct_refs	rv32i	magnetite	5562
@@ -422,7 +425,7 @@ insns	static_struct_refs	rv32i	rustc-llvm-O3	692
 insns	static_table	rv32i	magnetite	1472
 insns	static_table	rv32i	rustc-llvm-O0	1280
 insns	static_table	rv32i	rustc-llvm-O3	448
-insns	str_len	rv32i	magnetite	1412
+insns	str_len	rv32i	magnetite	580
 insns	str_len	rv32i	rustc-llvm-O0	1566
 insns	str_len	rv32i	rustc-llvm-O3	192
 insns	struct_by_value	rv32i	magnetite	448
@@ -515,7 +518,7 @@ size	app_sha256_block	rv32i	rustc-llvm-O3	812
 size	app_siphash	rv32i	magnetite	1516
 size	app_siphash	rv32i	rustc-llvm-O0	3996
 size	app_siphash	rv32i	rustc-llvm-O3	2048
-size	app_sort_search	rv32i	magnetite	1708
+size	app_sort_search	rv32i	magnetite	1656
 size	app_sort_search	rv32i	rustc-llvm-O0	3392
 size	app_sort_search	rv32i	rustc-llvm-O3	1828
 size	app_tokenizer	rv32i	magnetite	1356
@@ -614,7 +617,7 @@ size	cmp_ordering	rv32i	rustc-llvm-O3	172
 size	const_aggregates	rv32i	magnetite	248
 size	const_aggregates	rv32i	rustc-llvm-O0	384
 size	const_aggregates	rv32i	rustc-llvm-O3	128
-size	const_local_table	rv32i	magnetite	1748
+size	const_local_table	rv32i	magnetite	1732
 size	const_local_table	rv32i	rustc-llvm-O0	2676
 size	const_local_table	rv32i	rustc-llvm-O3	1792
 size	div_const_signed	rv32i	magnetite	2312
@@ -869,7 +872,7 @@ size	saturating_signed	rv32i	rustc-llvm-O3	284
 size	signed_div	rv32i	magnetite	304
 size	signed_div	rv32i	rustc-llvm-O0	704
 size	signed_div	rv32i	rustc-llvm-O3	572
-size	size_of_val	rv32i	magnetite	88
+size	size_of_val	rv32i	magnetite	44
 size	size_of_val	rv32i	rustc-llvm-O0	716
 size	size_of_val	rv32i	rustc-llvm-O3	24
 size	slice_mut_param	rv32i	magnetite	116
@@ -893,6 +896,9 @@ size	stack_args	rv32i	rustc-llvm-O3	1284
 size	stack_recursion	rv32i	magnetite	300
 size	stack_recursion	rv32i	rustc-llvm-O0	576
 size	stack_recursion	rv32i	rustc-llvm-O3	552
+size	static_fields_known	rv32i	magnetite	84
+size	static_fields_known	rv32i	rustc-llvm-O0	756
+size	static_fields_known	rv32i	rustc-llvm-O3	64
 size	static_large_table	rv32i	magnetite	4696
 size	static_large_table	rv32i	rustc-llvm-O0	1796
 size	static_large_table	rv32i	rustc-llvm-O3	852
@@ -905,7 +911,7 @@ size	static_struct_refs	rv32i	rustc-llvm-O3	56
 size	static_table	rv32i	magnetite	92
 size	static_table	rv32i	rustc-llvm-O0	436
 size	static_table	rv32i	rustc-llvm-O3	28
-size	str_len	rv32i	magnetite	96
+size	str_len	rv32i	magnetite	44
 size	str_len	rv32i	rustc-llvm-O0	124
 size	str_len	rv32i	rustc-llvm-O3	12
 size	struct_by_value	rv32i	magnetite	28
