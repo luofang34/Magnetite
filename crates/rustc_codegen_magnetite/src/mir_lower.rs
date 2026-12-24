@@ -66,6 +66,8 @@
 //! - Within a block, an operation made before is not made again, bytes loaded or stored
 //!   before are not loaded again while nothing can have written them, and the constants
 //!   in an address are added last, where the load or store holds them (`local`).
+//! - A block that one edge leads to is handed what the block before that edge made and it
+//!   would make again, a load while nothing is written between the two (`carry`).
 //! - A branch on a comparison with zero, or on the equality of two values, tests the value
 //!   or the exclusive or of the two instead (`branch`).
 //! - Function pointers and trait objects behind `&` and `&mut`, closures among them: a
@@ -107,6 +109,7 @@ use rustc_middle::ty::{
 use rustc_target::spec::Arch;
 
 mod branch;
+mod carry;
 mod data;
 mod frame;
 mod helper;
@@ -1069,6 +1072,9 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         }
     }
     for f in &mut functions {
+        if carry::hand_on(f) {
+            prune::drop_unread(f);
+        }
         // A condition the last round stopped testing may have been all that read another.
         while branch::test_values(f) {
             prune::drop_unread(f);

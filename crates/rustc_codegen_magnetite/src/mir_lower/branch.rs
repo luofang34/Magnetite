@@ -109,6 +109,11 @@ pub(super) fn test_values(f: &mut FunctionV2) -> bool {
                     f.value_types[dst as usize] = op_ty;
                     (dst, op == BinOpV2::Eq)
                 }
+                // Nothing is below zero: what is above it is what is not it.
+                BinOpV2::GtU if zero(rhs) => (lhs, false),
+                BinOpV2::LtU if zero(lhs) => (rhs, false),
+                BinOpV2::LeU if zero(rhs) => (lhs, true),
+                BinOpV2::GeU if zero(lhs) => (rhs, true),
                 // The other value of a flag.
                 BinOpV2::Xor if is_flag(block, lhs) && constant(block, rhs) == Some(1) => {
                     (lhs, true)
@@ -253,6 +258,32 @@ mod tests {
                 binary((instrs, types), op, U32, zero, 1)
             });
             assert_eq!(tested(&before), 0);
+        }
+    }
+
+    #[test]
+    fn an_unsigned_comparison_with_zero_is_the_value() {
+        for op in [BinOpV2::GtU, BinOpV2::LeU] {
+            let before = branching(|instrs, types| {
+                let zero = constant_of(instrs, types, 0);
+                binary((instrs, types), op, U32, 0, zero)
+            });
+            assert_eq!(tested(&before), 0);
+        }
+        for op in [BinOpV2::LtU, BinOpV2::GeU] {
+            let before = branching(|instrs, types| {
+                let zero = constant_of(instrs, types, 0);
+                binary((instrs, types), op, U32, zero, 1)
+            });
+            assert_eq!(tested(&before), 0);
+        }
+        // Zero on the other side settles nothing about the value.
+        for op in [BinOpV2::LtU, BinOpV2::GeU] {
+            let before = branching(|instrs, types| {
+                let zero = constant_of(instrs, types, 0);
+                binary((instrs, types), op, U32, 0, zero)
+            });
+            assert_eq!(tested(&before), 2);
         }
     }
 
