@@ -20,7 +20,7 @@ const SMALL: usize = 24;
 
 /// Values of the caller that a body of several blocks may hand on to the rest of the
 /// calling block. Each is one more parameter of every block of the body.
-const MAX_CARRIED: usize = 6;
+const MAX_CARRIED: usize = 12;
 
 /// Instructions past which a function takes no more bodies in.
 const MAX_GROWN: usize = 4096;
