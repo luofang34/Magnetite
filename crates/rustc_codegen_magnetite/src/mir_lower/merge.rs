@@ -130,9 +130,21 @@ pub(super) fn fold_wrappers(
         }
     }
 
+    drop_functions(&dropped, functions, names, param_types, ret_types);
+}
+
+/// Drops the functions marked in `dropped` from the module's functions and from the tables
+/// that run beside them, and renumbers the calls of those that stay.
+pub(super) fn drop_functions(
+    dropped: &[bool],
+    functions: &mut Vec<FunctionV2>,
+    names: &mut Vec<String>,
+    param_types: &mut Vec<Vec<IntTy>>,
+    ret_types: &mut Vec<IntTy>,
+) {
     let mut new_index = Vec::with_capacity(functions.len());
     let mut kept = 0u32;
-    for &gone in &dropped {
+    for &gone in dropped {
         new_index.push(kept);
         kept += u32::from(!gone);
     }
@@ -140,10 +152,10 @@ pub(super) fn fold_wrappers(
         let mut gone = dropped.iter();
         items.retain(|_| !*gone.next().unwrap());
     }
-    retain(functions, &dropped);
-    retain(names, &dropped);
-    retain(param_types, &dropped);
-    retain(ret_types, &dropped);
+    retain(functions, dropped);
+    retain(names, dropped);
+    retain(param_types, dropped);
+    retain(ret_types, dropped);
     for f in functions.iter_mut() {
         callees(f).for_each(|c| *c = new_index[*c as usize]);
     }

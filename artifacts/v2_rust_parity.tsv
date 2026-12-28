@@ -127,6 +127,10 @@ generic_multi_instance	off	ok
 generic_multi_instance	on	ok
 i64_arith	off	ok
 i64_arith	on	ok
+inline_branchy_callee	off	ok
+inline_branchy_callee	on	ok
+inline_recursive_pair	off	ok
+inline_recursive_pair	on	ok
 iter_sum	off	ok
 iter_sum	on	ok
 large_array_copy	off	ok
