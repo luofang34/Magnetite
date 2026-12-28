@@ -43,6 +43,10 @@ checked_add_opt	off	ok
 checked_add_opt	on	ok
 checked_arith	off	ok
 checked_arith	on	ok
+checked_mul_wide_const	off	ok
+checked_mul_wide_const	on	ok
+checked_mul_widths	off	ok
+checked_mul_widths	on	ok
 checked_ops_option	off	ok
 checked_ops_option	on	ok
 clamp_signum	off	ok
@@ -57,6 +61,10 @@ cmp_ordering	off	ok
 cmp_ordering	on	ok
 const_aggregates	off	ok
 const_aggregates	on	ok
+div_const_signed	off	ok
+div_const_signed	on	ok
+div_const_unsigned	off	ok
+div_const_unsigned	on	ok
 div_rem_64	off	ok
 div_rem_64	on	ok
 diverging_local_fn	off	ok
@@ -135,6 +143,8 @@ min_max	off	ok
 min_max	on	ok
 min_max_wide	off	ok
 min_max_wide	on	ok
+mul_const	off	ok
+mul_const	on	ok
 mut_ref_local	off	ok
 mut_ref_local	on	ok
 narrow_casts	off	ok
