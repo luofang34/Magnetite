@@ -51,6 +51,8 @@ bit_counts	off	ok
 bit_counts	on	ok
 bit_counts_wide	off	ok
 bit_counts_wide	on	ok
+block_reloads	off	ok
+block_reloads	on	ok
 bool_char_fields	off	ok
 bool_char_fields	on	ok
 bool_logic	off	ok

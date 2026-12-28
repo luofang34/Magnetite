@@ -632,9 +632,10 @@ fn ways<'a>(block: &'a BlockV2, seen: &Seen) -> Vec<(Option<(u32, bool)>, u32, &
     }
 }
 
-/// The blocks an edge goes back to: every way round a loop passes one.
-fn loop_heads(f: &FunctionV2) -> Vec<bool> {
-    let mut heads = vec![false; f.blocks.len()];
+/// The edges that go back to a block on the way that led to them, as the block left and
+/// the block gone back to. Every way round a loop takes one.
+pub(super) fn back_edges(f: &FunctionV2) -> Vec<(usize, usize)> {
+    let mut back = Vec::new();
     // Whether a block is on the path from the entry, or was.
     let mut on_path: Vec<Option<bool>> = vec![None; f.blocks.len()];
     let mut path = vec![(0usize, inline::targets(&f.blocks[0].term))];
@@ -645,16 +646,17 @@ fn loop_heads(f: &FunctionV2) -> Vec<bool> {
             path.pop();
             continue;
         };
-        let target = target as usize;
+        let (at, target) = (*at, target as usize);
         match on_path[target] {
             None => {
                 on_path[target] = Some(true);
                 path.push((target, inline::targets(&f.blocks[target].term)));
             }
-            Some(back) => heads[target] |= back,
+            Some(true) => back.push((at, target)),
+            Some(false) => {}
         }
     }
-    heads
+    back
 }
 
 /// An edge: the block it leaves, and for a branch the way its condition went.
@@ -710,7 +712,10 @@ fn entries(f: &FunctionV2) -> Option<Vec<Option<Entry>>> {
         let ty = |&param: &u32| f.value_types[param as usize];
         block.params.iter().map(ty).collect()
     };
-    let heads = loop_heads(f);
+    let mut heads = vec![false; f.blocks.len()];
+    for (_, head) in back_edges(f) {
+        heads[head] = true;
+    }
     let mut known: Vec<Option<Reached>> = vec![None; f.blocks.len()];
     let params = tys(f.blocks.first()?);
     known[0] = Some(Reached {

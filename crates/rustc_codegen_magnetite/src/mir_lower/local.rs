@@ -1,0 +1,663 @@
+//! What a block has worked out already.
+//!
+//! Lowering makes each access to memory from scratch: `w[i - 15]` read three times is
+//! three loads of an address formed three times. Within a block, this pass
+//!
+//! - writes a value that is another plus constants as that value plus one constant, and
+//!   moves the constant out of the shift or sum it is under, so that `w[i - 15]` and
+//!   `w[i - 2]` are at the same sum of the frame and `i << 2`, a constant apart that the
+//!   load holds itself;
+//! - gives an operation made before the value it had then;
+//! - gives a load of bytes that were loaded or stored before, with nothing written since
+//!   that could have reached them, the value they had.
+
+use std::collections::{HashMap, HashSet};
+
+use super::inline;
+use magnetite_ir_v2::{BinOpV2, CastOp, FunctionV2, InstrV2, IntTy, MemWidth};
+
+/// Whether an instruction that reads `val`, a value of `ty`, can hold it itself.
+fn small(ty: IntTy, val: u64) -> bool {
+    const REACH: u64 = 1 << 11;
+    val < REACH || val > ty.mask() - REACH
+}
+
+/// Bytes of memory the block has read or written.
+struct Held {
+    /// Their address: a value, and a constant added to it.
+    base: u32,
+    offset: u32,
+    width: MemWidth,
+    /// A value whose low bits they are.
+    value: u32,
+    /// Whether the value is a load of them, and if so whether it extended their sign.
+    loaded: Option<bool>,
+}
+
+impl Held {
+    /// Whether a store of `width` at `offset` from the same base leaves the bytes alone.
+    fn apart(&self, offset: u32, width: MemWidth) -> bool {
+        let after = self.offset.wrapping_sub(offset);
+        after >= width.bits() / 8 && after.wrapping_neg() >= self.width.bits() / 8
+    }
+}
+
+/// An operation and what it reads.
+type Made = (u8, u8, u8, u32, u32);
+
+/// A block being written again.
+struct Block<'a> {
+    types: &'a mut Vec<IntTy>,
+    out: Vec<InstrV2>,
+    /// The earlier value a value is.
+    same: HashMap<u32, u32>,
+    /// The constant a value is, and the value that is a constant of a type.
+    consts: HashMap<u32, u64>,
+    constant: HashMap<(u8, u64), u32>,
+    /// The value and constant a value is the sum of.
+    sums: HashMap<u32, (u32, u64)>,
+    summed: HashMap<(u32, u64), u32>,
+    made: HashMap<Made, u32>,
+    held: Vec<Held>,
+    /// The values that addresses are made of.
+    addresses: HashSet<u32>,
+}
+
+impl Block<'_> {
+    fn value(&self, value: u32) -> u32 {
+        self.same.get(&value).copied().unwrap_or(value)
+    }
+
+    fn new_value(&mut self, ty: IntTy) -> u32 {
+        self.types.push(ty);
+        self.types.len() as u32 - 1
+    }
+
+    fn ty(&self, value: u32) -> IntTy {
+        self.types[value as usize]
+    }
+
+    /// Lets `dst` be `value`, which has its type.
+    fn is(&mut self, dst: u32, value: u32) {
+        self.same.insert(dst, value);
+    }
+
+    fn konst(&mut self, dst: Option<u32>, ty: IntTy, val: u64) -> u32 {
+        let val = val & ty.mask();
+        if let Some(&found) = self.constant.get(&(ty as u8, val)) {
+            if let Some(dst) = dst {
+                self.is(dst, found);
+            }
+            return found;
+        }
+        let dst = dst.unwrap_or_else(|| self.new_value(ty));
+        self.out.push(InstrV2::Const { dst, ty, val });
+        self.consts.insert(dst, val);
+        self.constant.insert((ty as u8, val), dst);
+        dst
+    }
+
+    /// The value of `lhs op rhs`, as `dst` if it is given and the operation is new.
+    fn binary(&mut self, dst: Option<u32>, op: BinOpV2, ty: IntTy, lhs: u32, rhs: u32) -> u32 {
+        let either_way = matches!(
+            op,
+            BinOpV2::Add | BinOpV2::And | BinOpV2::Or | BinOpV2::Xor | BinOpV2::Eq | BinOpV2::Ne
+        );
+        let (first, second) = if either_way && lhs > rhs {
+            (rhs, lhs)
+        } else {
+            (lhs, rhs)
+        };
+        let key = (0, op as u8, ty as u8, first, second);
+        if let Some(&found) = self.made.get(&key) {
+            if let Some(dst) = dst {
+                self.is(dst, found);
+            }
+            return found;
+        }
+        let dst = dst.unwrap_or_else(|| self.new_value(op.result_ty(ty)));
+        self.out.push(InstrV2::Binary {
+            dst,
+            op,
+            op_ty: ty,
+            lhs,
+            rhs,
+        });
+        self.made.insert(key, dst);
+        dst
+    }
+
+    /// The value and constant `value` is the sum of.
+    fn parts(&self, value: u32) -> (u32, u64) {
+        self.sums.get(&value).copied().unwrap_or((value, 0))
+    }
+
+    /// Makes `dst` the sum of `base` and `offset`.
+    fn sum(&mut self, dst: u32, ty: IntTy, base: u32, offset: u64) {
+        let offset = offset & ty.mask();
+        if offset == 0 {
+            return self.is(dst, base);
+        }
+        if let Some(&found) = self.summed.get(&(base, offset)) {
+            return self.is(dst, found);
+        }
+        // The smaller of the constant to add and the constant to take away.
+        let back = offset.wrapping_neg() & ty.mask();
+        let (op, by) = if back < offset {
+            (BinOpV2::Sub, back)
+        } else {
+            (BinOpV2::Add, offset)
+        };
+        let by = self.konst(None, ty, by);
+        let made = self.binary(Some(dst), op, ty, base, by);
+        self.sums.insert(made, (base, offset));
+        self.summed.insert((base, offset), made);
+    }
+
+    fn arithmetic(&mut self, dst: u32, op: BinOpV2, ty: IntTy, lhs: u32, rhs: u32) {
+        let constant = |value: u32| self.consts.get(&value).copied();
+        let constants = (constant(lhs), constant(rhs));
+        // The value a constant is added to or taken from, and the constant to add.
+        let moved = match (op, constants) {
+            (BinOpV2::Add, (None, Some(by))) => Some((lhs, by)),
+            (BinOpV2::Sub, (None, Some(by))) => Some((lhs, by.wrapping_neg())),
+            (BinOpV2::Add, (Some(by), None)) => Some((rhs, by)),
+            _ => None,
+        };
+        if let Some((value, by)) = moved {
+            let (base, before) = self.parts(value);
+            let offset = before.wrapping_add(by) & ty.mask();
+            // Two constants become one; one stays as it was written.
+            if before != 0 && (offset == 0 || small(ty, offset)) {
+                return self.sum(dst, ty, base, offset);
+            }
+            let made = self.binary(Some(dst), op, ty, lhs, rhs);
+            self.sums.entry(made).or_insert((base, offset));
+            self.summed.entry((base, offset)).or_insert(made);
+            return;
+        }
+        let ((left, left_by), (right, right_by)) = (self.parts(lhs), self.parts(rhs));
+        // A constant that was added under the operation, added after it, and what the
+        // operation is of then.
+        let after = match (op, constants) {
+            (BinOpV2::Add, (None, None)) => Some((left_by.wrapping_add(right_by), right)),
+            (BinOpV2::Sub, (None, None)) => Some((left_by.wrapping_sub(right_by), right)),
+            (BinOpV2::Shl, (None, Some(by))) => {
+                Some((left_by << (by as u32 & ty.shift_mask()), rhs))
+            }
+            _ => None,
+        };
+        // Worth an operation more only where a load or store can hold the constant.
+        let after = after.filter(|_| self.addresses.contains(&dst));
+        match after.map(|(offset, right)| (offset & ty.mask(), right)) {
+            Some((offset, right)) if offset != 0 && small(ty, offset) => {
+                let under = self.binary(None, op, ty, left, right);
+                self.sum(dst, ty, under, offset);
+            }
+            _ => {
+                self.binary(Some(dst), op, ty, lhs, rhs);
+            }
+        }
+    }
+
+    /// The bytes at `addr` as a load of `width` gives them, from a value that holds them.
+    fn reread(&self, held: usize, signed: bool, dst_ty: IntTy) -> Option<InstrV2> {
+        let Held {
+            value,
+            width,
+            loaded,
+            ..
+        } = self.held[held];
+        let ty = self.ty(value);
+        let bits = |ty: IntTy| ty.bit_width();
+        // The value is the bytes, or the bytes with nothing above them.
+        let exact = bits(ty) == width.bits();
+        let clear = loaded == Some(false) && !signed;
+        if !(exact || clear || (loaded == Some(signed) && ty == dst_ty)) {
+            return None;
+        }
+        let op = match bits(dst_ty).cmp(&bits(ty)) {
+            _ if ty == dst_ty => return Some(InstrV2::Copy { dst: 0, src: value }),
+            std::cmp::Ordering::Equal => CastOp::Bitcast,
+            std::cmp::Ordering::Less => CastOp::Trunc,
+            std::cmp::Ordering::Greater if signed => CastOp::SExt,
+            std::cmp::Ordering::Greater => CastOp::ZExt,
+        };
+        Some(InstrV2::Cast {
+            dst: 0,
+            op,
+            src_ty: ty,
+            dst_ty,
+            src: value,
+        })
+    }
+
+    fn instr(&mut self, instr: &InstrV2) {
+        match instr.clone() {
+            InstrV2::Const { dst, ty, val } => {
+                self.konst(Some(dst), ty, val);
+            }
+            InstrV2::Copy { dst, src } => self.is(dst, self.value(src)),
+            InstrV2::Binary {
+                dst,
+                op,
+                op_ty,
+                lhs,
+                rhs,
+            } => self.arithmetic(dst, op, op_ty, self.value(lhs), self.value(rhs)),
+            InstrV2::Cast {
+                dst,
+                op,
+                src_ty,
+                dst_ty,
+                src,
+            } => {
+                let src = self.value(src);
+                let key = (1, op as u8, dst_ty as u8, src, 0);
+                match self.made.get(&key) {
+                    Some(&found) => self.is(dst, found),
+                    None => {
+                        self.made.insert(key, dst);
+                        self.out.push(InstrV2::Cast {
+                            dst,
+                            op,
+                            src_ty,
+                            dst_ty,
+                            src,
+                        });
+                    }
+                }
+            }
+            InstrV2::Load {
+                dst,
+                width,
+                signed,
+                dst_ty,
+                addr,
+            } => {
+                let addr = self.value(addr);
+                let (base, offset) = self.parts(addr);
+                let at = (base, offset as u32, width);
+                let there = |held: &Held| (held.base, held.offset, held.width) == at;
+                let known = self.held.iter().position(there);
+                match known.and_then(|held| self.reread(held, signed, dst_ty)) {
+                    Some(InstrV2::Copy { src, .. }) => self.is(dst, src),
+                    Some(InstrV2::Cast {
+                        op,
+                        src_ty,
+                        dst_ty,
+                        src,
+                        ..
+                    }) => self.out.push(InstrV2::Cast {
+                        dst,
+                        op,
+                        src_ty,
+                        dst_ty,
+                        src,
+                    }),
+                    _ => {
+                        self.out.push(InstrV2::Load {
+                            dst,
+                            width,
+                            signed,
+                            dst_ty,
+                            addr,
+                        });
+                        self.held.retain(|held| !there(held));
+                        self.held.push(Held {
+                            base,
+                            offset: offset as u32,
+                            width,
+                            value: dst,
+                            loaded: Some(signed),
+                        });
+                    }
+                }
+            }
+            InstrV2::Store { width, addr, val } => {
+                let (addr, val) = (self.value(addr), self.value(val));
+                let (base, offset) = self.parts(addr);
+                let offset = offset as u32;
+                let there = |held: &Held| {
+                    (held.base, held.offset, held.width, held.value) == (base, offset, width, val)
+                };
+                // The bytes are there already.
+                if self.held.iter().any(there) {
+                    return;
+                }
+                self.held
+                    .retain(|held| held.base == base && held.apart(offset, width));
+                self.held.push(Held {
+                    base,
+                    offset,
+                    width,
+                    value: val,
+                    loaded: None,
+                });
+                self.out.push(InstrV2::Store { width, addr, val });
+            }
+            InstrV2::Call { dst, callee, args } => {
+                self.held.clear();
+                let args = args.iter().map(|&arg| self.value(arg)).collect();
+                self.out.push(InstrV2::Call { dst, callee, args });
+            }
+        }
+    }
+}
+
+/// Writes each block of `f` with what it works out twice worked out once. What this
+/// leaves unread is still there.
+pub(super) fn share(f: &mut FunctionV2) {
+    for block in &mut f.blocks {
+        let mut addresses = HashSet::new();
+        for instr in block.instrs.iter().rev() {
+            match *instr {
+                InstrV2::Load { addr, .. } | InstrV2::Store { addr, .. } => {
+                    addresses.insert(addr);
+                }
+                InstrV2::Copy { dst, src } if addresses.contains(&dst) => {
+                    addresses.insert(src);
+                }
+                InstrV2::Binary {
+                    dst,
+                    op: BinOpV2::Add | BinOpV2::Sub | BinOpV2::Shl,
+                    lhs,
+                    rhs,
+                    ..
+                } if addresses.contains(&dst) => addresses.extend([lhs, rhs]),
+                _ => {}
+            }
+        }
+        let mut work = Block {
+            types: &mut f.value_types,
+            out: Vec::with_capacity(block.instrs.len()),
+            same: HashMap::new(),
+            consts: HashMap::new(),
+            constant: HashMap::new(),
+            sums: HashMap::new(),
+            summed: HashMap::new(),
+            made: HashMap::new(),
+            held: Vec::new(),
+            addresses,
+        };
+        for instr in &block.instrs {
+            work.instr(instr);
+        }
+        block.term = inline::map_term(&block.term, &|value| work.value(value), &|b| b);
+        block.instrs = work.out;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::prune;
+    use super::*;
+    use magnetite_ir_v2::{
+        eval_v2_module, validate_v2_module, BlockV2, ModuleV2, TermV2, MINI_IR_V2_VERSION,
+    };
+
+    const U32: IntTy = IntTy::U32;
+    const MEM: u32 = 256;
+
+    /// A function `(a, b) -> U32` of one block under construction. Addresses are kept
+    /// inside memory by masking.
+    struct Build {
+        types: Vec<IntTy>,
+        instrs: Vec<InstrV2>,
+    }
+
+    impl Build {
+        fn new() -> Build {
+            Build {
+                types: vec![U32, U32],
+                instrs: Vec::new(),
+            }
+        }
+
+        fn value(&mut self, ty: IntTy) -> u32 {
+            self.types.push(ty);
+            self.types.len() as u32 - 1
+        }
+
+        fn konst(&mut self, val: u64) -> u32 {
+            let dst = self.value(U32);
+            self.instrs.push(InstrV2::Const { dst, ty: U32, val });
+            dst
+        }
+
+        fn op(&mut self, op: BinOpV2, lhs: u32, rhs: u32) -> u32 {
+            let dst = self.value(op.result_ty(U32));
+            self.instrs.push(InstrV2::Binary {
+                dst,
+                op,
+                op_ty: U32,
+                lhs,
+                rhs,
+            });
+            dst
+        }
+
+        fn op_const(&mut self, op: BinOpV2, lhs: u32, rhs: u64) -> u32 {
+            let rhs = self.konst(rhs);
+            self.op(op, lhs, rhs)
+        }
+
+        /// An address inside memory that depends on `value`, a multiple of four.
+        fn inside(&mut self, value: u32) -> u32 {
+            self.op_const(BinOpV2::And, value, 0x7C)
+        }
+
+        fn load(&mut self, width: MemWidth, signed: bool, ty: IntTy, addr: u32) -> u32 {
+            let dst = self.value(ty);
+            self.instrs.push(InstrV2::Load {
+                dst,
+                width,
+                signed,
+                dst_ty: ty,
+                addr,
+            });
+            dst
+        }
+
+        fn word(&mut self, addr: u32) -> u32 {
+            self.load(MemWidth::Word, false, U32, addr)
+        }
+
+        fn store(&mut self, width: MemWidth, addr: u32, val: u32) {
+            self.instrs.push(InstrV2::Store { width, addr, val });
+        }
+
+        fn module(self, ret: u32) -> ModuleV2 {
+            let entry = BlockV2 {
+                params: vec![0, 1],
+                instrs: self.instrs,
+                term: TermV2::Return { val: ret },
+            };
+            let f = FunctionV2 {
+                name: b"f".to_vec(),
+                param_count: 2,
+                value_types: self.types,
+                ret_ty: U32,
+                blocks: vec![entry],
+            };
+            ModuleV2 {
+                version: MINI_IR_V2_VERSION,
+                feature_flags: 0,
+                mem_size: MEM,
+                entry_func: 0,
+                functions: vec![f],
+            }
+        }
+    }
+
+    /// `before` with its blocks shared; checked to return what `before` does and to leave
+    /// memory as it does, on a grid of arguments.
+    fn shared(before: &ModuleV2) -> ModuleV2 {
+        assert!(validate_v2_module(before));
+        let mut after = before.clone();
+        for f in &mut after.functions {
+            share(f);
+            prune::drop_unread(f);
+        }
+        assert!(validate_v2_module(&after));
+        let mem: Vec<u8> = (0..MEM).map(|at| (at * 37 + 11) as u8).collect();
+        let values = [0u32, 1, 3, 4, 8, 60, 64, 127, 128, 0x8000_0004, u32::MAX];
+        for a in values {
+            for b in values {
+                let args = [u64::from(a), u64::from(b)];
+                let run = |m: &ModuleV2| {
+                    let outcome = eval_v2_module(m, 0, &args, &mem, 100_000);
+                    outcome.ok().map(|outcome| (outcome.value, outcome.mem))
+                };
+                assert_eq!(run(&after), run(before), "({a}, {b})");
+            }
+        }
+        after
+    }
+
+    fn count(m: &ModuleV2, which: impl Fn(&InstrV2) -> bool) -> usize {
+        let block = &m.functions[0].blocks[0];
+        block.instrs.iter().filter(|instr| which(instr)).count()
+    }
+
+    fn loads(m: &ModuleV2) -> usize {
+        count(m, |instr| matches!(instr, InstrV2::Load { .. }))
+    }
+
+    fn stores(m: &ModuleV2) -> usize {
+        count(m, |instr| matches!(instr, InstrV2::Store { .. }))
+    }
+
+    #[test]
+    fn bytes_loaded_twice_are_loaded_once() {
+        // The same address formed twice, read three times.
+        let mut b = Build::new();
+        let base = b.inside(0);
+        let first = b.op_const(BinOpV2::Add, base, 8);
+        let one = b.word(first);
+        let two = b.word(first);
+        let again = b.op_const(BinOpV2::Add, base, 8);
+        let three = b.word(again);
+        let sum = b.op(BinOpV2::Add, one, two);
+        let ret = b.op(BinOpV2::Xor, sum, three);
+        assert_eq!(loads(&shared(&b.module(ret))), 1);
+    }
+
+    #[test]
+    fn a_store_ends_what_it_may_have_reached() {
+        // Beside the bytes, on them, and at an address that may be anywhere.
+        for (at, kept) in [(Some(12), true), (Some(6), false), (None, false)] {
+            let mut b = Build::new();
+            let base = b.inside(0);
+            let addr = b.op_const(BinOpV2::Add, base, 8);
+            let one = b.word(addr);
+            let other = match at {
+                Some(offset) => b.op_const(BinOpV2::Add, base, offset),
+                None => b.inside(1),
+            };
+            b.store(MemWidth::Word, other, one);
+            let two = b.word(addr);
+            let ret = b.op(BinOpV2::Sub, two, one);
+            let after = shared(&b.module(ret));
+            assert_eq!(loads(&after), if kept { 1 } else { 2 }, "{at:?}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_were_stored_are_not_loaded() {
+        let mut b = Build::new();
+        let addr = b.inside(0);
+        b.store(MemWidth::Word, addr, 1);
+        let word = b.word(addr);
+        // Storing them again changes nothing.
+        b.store(MemWidth::Word, addr, word);
+        let ret = b.op_const(BinOpV2::Add, word, 1);
+        let after = shared(&b.module(ret));
+        assert_eq!((loads(&after), stores(&after)), (0, 1));
+    }
+
+    #[test]
+    fn narrow_bytes_are_widened_as_the_load_would() {
+        for signed in [false, true] {
+            let mut b = Build::new();
+            let addr = b.inside(0);
+            let byte = b.value(IntTy::U8);
+            b.instrs.push(InstrV2::Cast {
+                dst: byte,
+                op: CastOp::Trunc,
+                src_ty: U32,
+                dst_ty: IntTy::U8,
+                src: 1,
+            });
+            b.store(MemWidth::Byte, addr, byte);
+            let wide = b.load(MemWidth::Byte, signed, U32, addr);
+            // The low byte of a word that was stored is not known as a byte.
+            let next = b.op_const(BinOpV2::Add, addr, 4);
+            b.store(MemWidth::Word, next, 1);
+            let low = b.load(MemWidth::Byte, signed, U32, next);
+            let ret = b.op(BinOpV2::Add, wide, low);
+            assert_eq!(loads(&shared(&b.module(ret))), 1, "signed: {signed}");
+        }
+    }
+
+    #[test]
+    fn a_load_of_other_signedness_is_cast_from_the_first() {
+        let mut b = Build::new();
+        let addr = b.inside(0);
+        let unsigned = b.load(MemWidth::Half, false, U32, addr);
+        let again = b.load(MemWidth::Half, false, U32, addr);
+        let signed = b.load(MemWidth::Half, true, U32, addr);
+        let sum = b.op(BinOpV2::Add, unsigned, again);
+        let ret = b.op(BinOpV2::Xor, sum, signed);
+        // What the signed load gives is not in the zero-extended value as it stands.
+        assert_eq!(loads(&shared(&b.module(ret))), 2);
+    }
+
+    #[test]
+    fn constants_come_out_of_shifts_and_sums() {
+        // `mem[base + ((i - 3) << 2)] + mem[base + ((i - 1) << 2)]`, the index kept inside.
+        let mut b = Build::new();
+        let base = b.konst(64);
+        let i = b.op_const(BinOpV2::And, 0, 7);
+        let i = b.op_const(BinOpV2::Add, i, 4);
+        let mut words = Vec::new();
+        for back in [3u64, 1] {
+            let index = b.op_const(BinOpV2::Sub, i, back);
+            let scaled = b.op_const(BinOpV2::Shl, index, 2);
+            let addr = b.op(BinOpV2::Add, base, scaled);
+            words.push(b.word(addr));
+        }
+        let ret = b.op(BinOpV2::Add, words[0], words[1]);
+        let after = shared(&b.module(ret));
+        let shifts =
+            |instr: &InstrV2| matches!(instr, InstrV2::Binary { op, .. } if *op == BinOpV2::Shl);
+        assert_eq!((loads(&after), count(&after, shifts)), (2, 1));
+    }
+
+    #[test]
+    fn a_call_ends_what_is_known_of_memory() {
+        let mut b = Build::new();
+        let addr = b.inside(0);
+        let one = b.word(addr);
+        let dst = b.value(U32);
+        b.instrs.push(InstrV2::Call {
+            dst,
+            callee: 1,
+            args: vec![addr],
+        });
+        let two = b.word(addr);
+        let sum = b.op(BinOpV2::Add, one, two);
+        let ret = b.op(BinOpV2::Add, sum, dst);
+        let mut m = b.module(ret);
+        // The callee writes at the address it is given.
+        let mut callee = Build::new();
+        callee.types = vec![U32];
+        let nine = callee.konst(9);
+        callee.store(MemWidth::Word, 0, nine);
+        let mut callee = callee.module(nine).functions.remove(0);
+        callee.param_count = 1;
+        callee.blocks[0].params = vec![0];
+        m.functions.push(callee);
+        assert_eq!(loads(&shared(&m)), 2);
+    }
+}
