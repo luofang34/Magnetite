@@ -45,6 +45,8 @@ array_loop	off	ok
 array_loop	on	ok
 array_of_structs	off	ok
 array_of_structs	on	ok
+arrays_beside_fields	off	ok
+arrays_beside_fields	on	ok
 assert_macro	off	ok
 assert_macro	on	ok
 bit_counts	off	ok

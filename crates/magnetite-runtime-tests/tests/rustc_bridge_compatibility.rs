@@ -2422,6 +2422,79 @@ pub fn unroll_shapes(x: u32) -> u32 {
             assert_eq!(eval_fn(&m, "unroll_shapes", &[x as u64]).0, want);
         }
     }
+
+    // Frame soundness from Rust source: raw-pointer indexing into sibling struct fields,
+    // arrays beside scalars, nested arrays, and &mut references across recursion.
+    let frame_src = r#"#![no_std]
+#[repr(C)]
+struct S {
+    a: [u32; 4],
+    b: u32,
+}
+
+#[inline(never)]
+unsafe fn write_next(q: *mut u32) {
+    *q.add(1) = 999;
+}
+
+pub fn raw_index_container_of(i: usize) -> u32 {
+    let mut s = S { a: [1, 2, 3, 4], b: 10 };
+    let p: *mut u32 = &raw mut s.a[i];
+    unsafe { *p.add(4 - i) = 99; }
+    s.b
+}
+
+pub fn raw_index_via_call(i: usize) -> u32 {
+    let mut s = S { a: [1, 2, 3, 4], b: 10 };
+    unsafe {
+        let p: *mut S = &raw mut s;
+        let q: *mut u32 = &raw mut (*p).a[i];
+        write_next(q);
+    }
+    s.b
+}
+
+pub fn raw_index_direct_via_call(i: usize) -> u32 {
+    let mut s = S { a: [1, 2, 3, 4], b: 10 };
+    let q: *mut u32 = &raw mut s.a[i];
+    unsafe { write_next(q); }
+    s.b
+}
+
+pub fn nested_and_scalar_beside(i: usize) -> u32 {
+    let mut rows = [[1u32, 2], [3, 4]];
+    let mut acc = 10u32;
+    rows[i & 1][(i >> 1) & 1] = acc;
+    acc = acc.wrapping_add(rows[0][0]).wrapping_add(rows[1][1]);
+    acc
+}
+
+fn rec_bump(n: u32, out: &mut u32) {
+    if n == 0 {
+        return;
+    }
+    let mut local = n;
+    rec_bump(n - 1, &mut local);
+    *out = out.wrapping_add(local);
+}
+
+pub fn ref_into_recursion(n: u32) -> u32 {
+    let mut total = 0u32;
+    rec_bump(n, &mut total);
+    total
+}
+"#;
+    for opt in ["0", "2"] {
+        let (m, _) = compile_inline_rust_with_env(frame_src, opt, &[], &[]).unwrap();
+        for i in 0..4u64 {
+            assert_eq!(eval_fn(&m, "raw_index_container_of", &[i]).0, 99, "opt={opt} i={i}");
+        }
+        assert_eq!(eval_fn(&m, "raw_index_via_call", &[3]).0, 999, "opt={opt}");
+        assert_eq!(eval_fn(&m, "raw_index_direct_via_call", &[3]).0, 999, "opt={opt}");
+        assert_eq!(eval_fn(&m, "nested_and_scalar_beside", &[0]).0, 24, "opt={opt}");
+        assert_eq!(eval_fn(&m, "nested_and_scalar_beside", &[3]).0, 21, "opt={opt}");
+        assert_eq!(eval_fn(&m, "ref_into_recursion", &[4]).0, 10, "opt={opt}");
+    }
 }
 
 #[test]

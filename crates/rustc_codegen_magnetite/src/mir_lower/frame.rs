@@ -32,6 +32,21 @@ pub(super) struct StackInfo {
     pub taken: Vec<u32>,
     /// The slots: a stack pointer, and the bytes from it at which one begins and ends.
     pub slots: Vec<(u32, i32, i32)>,
+    /// The sums that index an array of a length the lowering knows.
+    pub indexed: Vec<Indexed>,
+}
+
+/// A sum of an address and an index scaled to the elements of an array, which the bounds
+/// check before it keeps in the array.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Indexed {
+    pub sum: u32,
+    /// The address the index is added to.
+    pub base: u32,
+    /// The bytes from `base` at which the array begins and ends.
+    pub array: (i32, i32),
+    /// The bytes of an element.
+    pub stride: i32,
 }
 
 impl StackInfo {
@@ -39,6 +54,9 @@ impl StackInfo {
     pub fn rename(&mut self, map: &impl Fn(u32) -> u32) {
         self.taken.iter_mut().for_each(|v| *v = map(*v));
         self.slots.iter_mut().for_each(|slot| slot.0 = map(slot.0));
+        for indexed in &mut self.indexed {
+            (indexed.sum, indexed.base) = (map(indexed.sum), map(indexed.base));
+        }
     }
 
     /// Adds what is known of `callee`, whose values are now `map` of them in this function.
@@ -48,6 +66,12 @@ impl StackInfo {
         let slots = callee.slots.iter();
         self.slots
             .extend(slots.map(|&(sp, from, to)| (map(sp), from, to)));
+        let indexed = callee.indexed.iter().map(|&indexed| Indexed {
+            sum: map(indexed.sum),
+            base: map(indexed.base),
+            ..indexed
+        });
+        self.indexed.extend(indexed);
     }
 }
 
@@ -74,6 +98,14 @@ enum Known {
     /// A stack pointer plus this offset and a value that is not a constant: an element of
     /// an array in the frame, before the offset of the array is added.
     Indexed(i32),
+    /// An address in an array of the frame: `at` plus an index that is not a constant,
+    /// which is in the bytes of `element` for the index nought and in those of `array`
+    /// for any index.
+    Within {
+        at: i32,
+        element: (i32, i32),
+        array: (i32, i32),
+    },
     Other,
 }
 
@@ -169,6 +201,12 @@ fn known_values(
             }
         }
     }
+    let mut arrays: HashMap<(u32, u32), Indexed> = HashMap::new();
+    for indexed in &info.indexed {
+        arrays
+            .entry((indexed.sum, indexed.base))
+            .or_insert(*indexed);
+    }
     let mut known = vec![Known::Unseen; f.value_types.len()];
     for (index, &param) in f.blocks[0].params.iter().enumerate() {
         let is_root = index == 0 && info.root == Some(param);
@@ -223,8 +261,35 @@ fn known_values(
                                 formed,
                                 offset: offset.wrapping_add(by),
                             },
+                            Known::Within { at, element, array } => Known::Within {
+                                at: at.wrapping_add(by),
+                                element,
+                                array,
+                            },
                             _ => Known::Other,
                         }
+                    };
+                    // An index added to an address the frame holds an array at: in the
+                    // frame itself, or in an element of an array there.
+                    let element = |address: u32, index: Known| {
+                        let indexed = arrays.get(&(dst, address))?;
+                        let base = known[address as usize];
+                        let at = match base {
+                            Known::Within { at, .. } => at,
+                            _ => base.offset()?,
+                        };
+                        let from = at.checked_add(indexed.array.0)?;
+                        let to = at.checked_add(indexed.array.1)?;
+                        let element = (from, from.checked_add(indexed.stride)?);
+                        let array = match base {
+                            Known::Within { element, array, .. } => {
+                                (element.0 <= from && to <= element.1).then_some(array)?
+                            }
+                            _ => (from, to),
+                        };
+                        let whole = indexed.stride > 0 && element.1 <= to;
+                        let within = Known::Within { at, element, array };
+                        (op == BinOpV2::Add && index == Known::Other && whole).then_some(within)
                     };
                     let value = match (op, a, b) {
                         (_, Known::Const(a), Known::Const(b)) => {
@@ -234,6 +299,9 @@ fn known_values(
                             moved(address, by)
                         }
                         (BinOpV2::Add, Known::Const(by), address) => moved(address, by),
+                        _ if element(lhs, b).or_else(|| element(rhs, a)).is_some() => {
+                            element(lhs, b).or_else(|| element(rhs, a)).unwrap()
+                        }
                         (BinOpV2::Add, Known::Sp(sp) | Known::Indexed(sp), Known::Other)
                         | (BinOpV2::Add, Known::Other, Known::Sp(sp) | Known::Indexed(sp)) => {
                             Known::Indexed(sp)
@@ -297,7 +365,7 @@ fn survey(f: &FunctionV2, info: &StackInfo, sp_callee: &impl Fn(u32) -> bool) ->
             .copied()
             .filter(move |s| s.0 <= formed && formed <= s.1)
     };
-    let escapes = |found: &mut Survey, value: u32| {
+    let escapes = |found: &mut Survey, value: u32, via_call: bool| {
         let formed = match known[value as usize] {
             // Nothing says which slots a stack pointer gets to once it is out of sight.
             Known::Sp(_) | Known::Indexed(_) => {
@@ -314,6 +382,21 @@ fn survey(f: &FunctionV2, info: &StackInfo, sp_callee: &impl Fn(u32) -> bool) ->
                     found.lost |= !around(formed).any(inside);
                 }
                 formed
+            }
+            // Its array is in memory from where the address was made; non-call escapes
+            // may reach sibling fields in the enclosing slot.
+            Known::Within {
+                at, element, array, ..
+            } => {
+                found.lost |= at < element.0 || at > element.1;
+                if !via_call {
+                    let before = found.escaped.len();
+                    found
+                        .escaped
+                        .extend(slots.iter().copied().filter(|s| s.0 <= array.0 && array.1 <= s.1));
+                    found.lost |= found.escaped.len() == before;
+                }
+                return;
             }
             _ => return,
         };
@@ -337,6 +420,14 @@ fn survey(f: &FunctionV2, info: &StackInfo, sp_callee: &impl Fn(u32) -> bool) ->
             let access = |found: &mut Survey, addr: u32, width: MemWidth, store: bool| {
                 let address = known[addr as usize];
                 found.lost |= matches!(address, Known::Indexed(_));
+                // What is read or written of an element is in the element.
+                if let Known::Within { at, element, .. } = address {
+                    let Some(end) = at.checked_add(width.bytes() as i32) else {
+                        found.lost = true;
+                        return;
+                    };
+                    found.lost |= at < element.0 || end > element.1;
+                }
                 let (Some(formed), Some(offset)) = (address.formed(), address.offset()) else {
                     return;
                 };
@@ -370,6 +461,21 @@ fn survey(f: &FunctionV2, info: &StackInfo, sp_callee: &impl Fn(u32) -> bool) ->
                     dst, op, lhs, rhs, ..
                 } => {
                     let (a, b) = (known[*lhs as usize], known[*rhs as usize]);
+                    // An element of an array the lowering gave the bytes of: those stay
+                    // in memory, and what is beside them in the slot need not.
+                    if let Known::Within { array, .. } = known[*dst as usize] {
+                        // The slot an address was formed in is the one its array is in.
+                        let formed = [a, b].into_iter().find_map(|known| match known {
+                            Known::At { formed, .. } => Some(formed),
+                            _ => None,
+                        });
+                        let inside = |slot: &(i32, i32)| {
+                            let holds = slot.0 <= array.0 && array.1 <= slot.1;
+                            holds && formed.is_none_or(|at| slot.0 <= at && at <= slot.1)
+                        };
+                        found.lost |= !slots.iter().any(inside);
+                        found.escaped.push(array);
+                    }
                     match (op, a, b) {
                         // The offset of the array an element is in: the address reaches
                         // that array's slot, wherever in it the element is.
@@ -386,21 +492,21 @@ fn survey(f: &FunctionV2, info: &StackInfo, sp_callee: &impl Fn(u32) -> bool) ->
                             found.lost |= formed >= 0 || found.escaped.len() == before;
                         }
                         _ if known[*dst as usize] == Known::Other && !op.is_comparison() => {
-                            escapes(&mut found, *lhs);
-                            escapes(&mut found, *rhs);
+                            escapes(&mut found, *lhs, false);
+                            escapes(&mut found, *rhs, false);
                         }
                         _ => {}
                     }
                 }
                 InstrV2::Cast { dst, src, .. } => {
                     if known[*dst as usize] == Known::Other {
-                        escapes(&mut found, *src);
+                        escapes(&mut found, *src, false);
                     }
                 }
                 InstrV2::Load { addr, width, .. } => access(&mut found, *addr, *width, false),
                 InstrV2::Store { addr, val, width } => {
                     access(&mut found, *addr, *width, true);
-                    escapes(&mut found, *val);
+                    escapes(&mut found, *val, false);
                 }
                 InstrV2::Call { callee, args, .. } => {
                     let passed = if sp_callee(*callee) {
@@ -418,20 +524,20 @@ fn survey(f: &FunctionV2, info: &StackInfo, sp_callee: &impl Fn(u32) -> bool) ->
                         found.plain_calls.push(*callee as usize);
                         &args[..]
                     };
-                    passed.iter().for_each(|arg| escapes(&mut found, *arg));
+                    passed.iter().for_each(|arg| escapes(&mut found, *arg, true));
                 }
             }
         }
         match &block.term {
-            TermV2::Return { val } => escapes(&mut found, *val),
-            TermV2::BrIf { cond, .. } => escapes(&mut found, *cond),
+            TermV2::Return { val } => escapes(&mut found, *val, false),
+            TermV2::BrIf { cond, .. } => escapes(&mut found, *cond, false),
             TermV2::Jump { .. } | TermV2::Trap => {}
         }
         for (target, args) in targets(&block.term) {
             let params = &f.blocks[target as usize].params;
             for (&param, &arg) in params.iter().zip(args) {
                 if known[param as usize] == Known::Other {
-                    escapes(&mut found, arg);
+                    escapes(&mut found, arg, false);
                 }
             }
         }
@@ -967,6 +1073,7 @@ mod tests {
             root: Some(top),
             taken: Vec::new(),
             slots: vec![(top, -8, -4), (top, -12, -11), (top, -32, -16)],
+            indexed: Vec::new(),
         };
         let before = module(vec![f]);
         let after = kept_in_values(&before, &[info], &INPUTS);
@@ -995,6 +1102,7 @@ mod tests {
             root: Some(sp),
             taken: Vec::new(),
             slots: vec![(sp, -4, 0)],
+            indexed: Vec::new(),
         };
 
         let mut w = Writer::default();
@@ -1018,6 +1126,7 @@ mod tests {
             root: Some(top),
             taken: Vec::new(),
             slots: vec![(top, -4, 0), (top, -8, -4), (top, -16, -8)],
+            indexed: Vec::new(),
         };
 
         let before = module(vec![caller, callee]);
@@ -1054,10 +1163,260 @@ mod tests {
             root: Some(top),
             taken: Vec::new(),
             slots: vec![(top, -4, 0), (top, -8, -4)],
+            indexed: Vec::new(),
         };
         let before = module(vec![f]);
         let after = kept_in_values(&before, &[info], &INPUTS);
         assert_eq!(memory_instrs(&after.functions[0]), 3);
+    }
+
+    /// Four words indexed by a value and two words beside them in one slot. A loop counts
+    /// one of the two down, and reads and writes `by` bytes into the element the count
+    /// and `x` pick. Also the sum that indexes.
+    fn words_beside_an_array(by: i32) -> (FunctionV2, StackInfo, Indexed) {
+        let mut w = Writer::default();
+        let (x, y) = (w.value(U32), w.value(U32));
+        let top = w.constant(TOP as u32);
+        for element in 0..4 {
+            let addr = w.at(top, -32 + 4 * element);
+            let val = w.constant(0x0101_0101 * (element as u32 + 1));
+            let val = w.binary(BinOpV2::Xor, val, y);
+            w.store(addr, MemWidth::Word, val);
+        }
+        let left = w.at(top, -16);
+        let rounds = w.constant(5);
+        w.store(left, MemWidth::Word, rounds);
+        let total = w.at(top, -12);
+        w.store(total, MemWidth::Word, y);
+        let args = vec![x, top];
+        let entry = w.block(vec![x, y], TermV2::Jump { target: 1, args });
+
+        let (x, sp) = (w.value(U32), w.value(U32));
+        let left_at = w.at(sp, -16);
+        let left = w.load(left_at, MemWidth::Word, false, U32);
+        let picked = w.binary(BinOpV2::Add, x, left);
+        let three = w.constant(3);
+        let index = w.binary(BinOpV2::And, picked, three);
+        let two = w.constant(2);
+        let scaled = w.binary(BinOpV2::Shl, index, two);
+        let sum = w.binary(BinOpV2::Add, sp, scaled);
+        let element = w.at(sum, -32 + by);
+        let held = w.load(element, MemWidth::Word, false, U32);
+        let total_at = w.at(sp, -12);
+        let total = w.load(total_at, MemWidth::Word, false, U32);
+        let total = w.binary(BinOpV2::Add, total, held);
+        w.store(total_at, MemWidth::Word, total);
+        let mixed = w.binary(BinOpV2::Xor, held, total);
+        w.store(element, MemWidth::Word, mixed);
+        let one = w.constant(1);
+        let next = w.binary(BinOpV2::Sub, left, one);
+        w.store(left_at, MemWidth::Word, next);
+        let again = w.block(
+            vec![x, sp],
+            TermV2::BrIf {
+                cond: next,
+                then_target: 1,
+                then_args: vec![x, sp],
+                else_target: 2,
+                else_args: vec![sp],
+            },
+        );
+
+        let end = w.value(U32);
+        let total = w.at(end, -12);
+        let total = w.load(total, MemWidth::Word, false, U32);
+        let first = w.at(end, -32);
+        let first = w.load(first, MemWidth::Word, false, U32);
+        let left = w.at(end, -16);
+        let left = w.load(left, MemWidth::Word, false, U32);
+        let result = w.binary(BinOpV2::Xor, total, first);
+        let result = w.binary(BinOpV2::Add, result, left);
+        let done = w.block(vec![end], TermV2::Return { val: result });
+
+        let info = StackInfo {
+            root: Some(top),
+            taken: Vec::new(),
+            slots: vec![(top, -32, -8)],
+            indexed: Vec::new(),
+        };
+        let indexed = Indexed {
+            sum,
+            base: sp,
+            array: (-32, -16),
+            stride: 4,
+        };
+        (w.function(2, vec![entry, again, done]), info, indexed)
+    }
+
+    /// Of a slot that holds an array indexed by a value, the array stays in memory and
+    /// what is beside it does not.
+    #[test]
+    fn an_array_a_value_indexes_keeps_only_its_bytes_in_memory() {
+        let (f, mut info, indexed) = words_beside_an_array(0);
+        let before = module(vec![f]);
+        assert_eq!(memory_instrs(&before.functions[0]), 15);
+        // The lowering said nothing of the sum: the address reaches the whole slot.
+        let after = kept_in_values(&before, &[info.clone()], &INPUTS);
+        assert_eq!(memory_instrs(&after.functions[0]), 15);
+        // The four stores of the elements, the element read and written, and the first.
+        info.indexed.push(indexed);
+        let after = kept_in_values(&before, &[info], &INPUTS);
+        assert_eq!(memory_instrs(&after.functions[0]), 7);
+    }
+
+    /// An address that a constant takes out of the element it is of may be anywhere: here
+    /// it reaches the count beside the array.
+    #[test]
+    fn an_address_moved_out_of_its_element_keeps_the_frame_in_memory() {
+        for by in [-4, 4, 16] {
+            let (f, mut info, indexed) = words_beside_an_array(by);
+            info.indexed.push(indexed);
+            let before = module(vec![f]);
+            let after = kept_in_values(&before, &[info], &INPUTS);
+            assert_eq!(after, before, "{by}");
+        }
+        // An element of a size the array is not a number of, or of none, is not one.
+        for stride in [0, -4, 24] {
+            let (f, mut info, indexed) = words_beside_an_array(0);
+            info.indexed.push(Indexed { stride, ..indexed });
+            let before = module(vec![f]);
+            let after = kept_in_values(&before, &[info], &INPUTS);
+            assert_eq!(after, before, "{stride}");
+        }
+        // An array that is not in a slot is not one either.
+        let (f, mut info, indexed) = words_beside_an_array(0);
+        info.indexed.push(Indexed {
+            array: (-36, -16),
+            ..indexed
+        });
+        let before = module(vec![f]);
+        assert_eq!(kept_in_values(&before, &[info], &INPUTS), before);
+    }
+
+    /// Two elements of two halves and a word each, and a word beside them: `x` picks the
+    /// element and the half. The lowering gives the halves as `stride` bytes each.
+    fn halves_in_elements(stride: i32) -> (FunctionV2, StackInfo) {
+        let mut w = Writer::default();
+        let (x, y) = (w.value(U32), w.value(U32));
+        let top = w.constant(TOP as u32);
+        for element in 0..2 {
+            for half in 0..2 {
+                let addr = w.at(top, -32 + 8 * element + 2 * half);
+                let val = w.constant(0x1357 * (2 * element + half + 1) as u32);
+                let val = w.binary(BinOpV2::Xor, val, y);
+                w.store(addr, MemWidth::Half, val);
+            }
+            let addr = w.at(top, -28 + 8 * element);
+            let val = w.constant(0x0F0F_0F0F << element);
+            w.store(addr, MemWidth::Word, val);
+        }
+        let beside = w.at(top, -12);
+        w.store(beside, MemWidth::Word, x);
+        let one = w.constant(1);
+        let element = w.binary(BinOpV2::And, x, one);
+        let three = w.constant(3);
+        let scaled = w.binary(BinOpV2::Shl, element, three);
+        let outer = w.binary(BinOpV2::Add, top, scaled);
+        let half = w.binary(BinOpV2::ShrU, x, one);
+        let half = w.binary(BinOpV2::And, half, one);
+        let scaled = w.binary(BinOpV2::Shl, half, one);
+        let inner = w.binary(BinOpV2::Add, outer, scaled);
+        let addr = w.at(inner, -32);
+        let half = w.load(addr, MemWidth::Half, false, U32);
+        let addr = w.at(outer, -28);
+        let word = w.load(addr, MemWidth::Word, false, U32);
+        let beside = w.load(beside, MemWidth::Word, false, U32);
+        let result = w.binary(BinOpV2::Xor, half, word);
+        let result = w.binary(BinOpV2::Add, result, beside);
+        let block = w.block(vec![x, y], TermV2::Return { val: result });
+        let indexed = vec![
+            Indexed {
+                sum: outer,
+                base: top,
+                array: (-32, -16),
+                stride: 8,
+            },
+            Indexed {
+                sum: inner,
+                base: outer,
+                array: (-32, -28),
+                stride,
+            },
+        ];
+        let info = StackInfo {
+            root: Some(top),
+            taken: Vec::new(),
+            slots: vec![(top, -32, -8)],
+            indexed,
+        };
+        (w.function(2, vec![block]), info)
+    }
+
+    /// An array in the elements of an array is in the bytes of the one it is in.
+    #[test]
+    fn an_array_in_an_element_is_read_in_the_element() {
+        let (f, info) = halves_in_elements(2);
+        let before = module(vec![f]);
+        let after = kept_in_values(&before, &[info], &INPUTS);
+        assert_eq!(memory_instrs(&before.functions[0]), 10);
+        assert_eq!(memory_instrs(&after.functions[0]), 8);
+        // A read wider than the element is not of the element.
+        let (f, info) = halves_in_elements(1);
+        let before = module(vec![f]);
+        assert_eq!(kept_in_values(&before, &[info], &INPUTS), before);
+    }
+
+    #[test]
+    fn within_i32_wraparound_keeps_frame_in_memory() {
+        let mut w = Writer::default();
+        let x = w.value(U32);
+        let sp = w.constant(TOP as u32);
+        let beside = w.at(sp, -8);
+        let one = w.value(IntTy::U64);
+        w.instrs.push(InstrV2::Const {
+            dst: one,
+            ty: IntTy::U64,
+            val: 1,
+        });
+        w.store(beside, MemWidth::DWord, one);
+        let sum = w.binary(BinOpV2::Add, sp, x);
+        let ptr = w.at(sum, 0x7FFF_FFF8);
+        let n99 = w.value(IntTy::U64);
+        w.instrs.push(InstrV2::Const {
+            dst: n99,
+            ty: IntTy::U64,
+            val: 99,
+        });
+        w.store(ptr, MemWidth::DWord, n99);
+        let loaded = w.load(beside, MemWidth::DWord, false, IntTy::U64);
+        let res = w.value(U32);
+        w.instrs.push(InstrV2::Cast {
+            dst: res,
+            op: CastOp::Trunc,
+            src_ty: IntTy::U64,
+            dst_ty: U32,
+            src: loaded,
+        });
+        let block = w.block(vec![x], TermV2::Return { val: res });
+        let before = module(vec![w.function(1, vec![block])]);
+        let info = StackInfo {
+            root: Some(sp),
+            taken: Vec::new(),
+            slots: vec![(sp, -32, 0)],
+            indexed: vec![Indexed {
+                sum,
+                base: sp,
+                array: (-32, -16),
+                stride: 4,
+            }],
+        };
+        let mut after = before.clone();
+        keep_frames_in_values(&mut after.functions, &[info]);
+        let mem = vec![0u8; TOP as usize];
+        let got = eval_v2_module(&after, 0, &[0x8000_0000], &mem, 10_000)
+            .unwrap()
+            .value;
+        assert_eq!(got, 99);
     }
 
     #[test]
@@ -1088,6 +1447,7 @@ mod tests {
             root: Some(sp),
             taken: Vec::new(),
             slots: vec![(sp, -16, 0)],
+            indexed: Vec::new(),
         };
         let mut after = before.clone();
         keep_frames_in_values(&mut after.functions, &[info]);
@@ -1118,6 +1478,7 @@ mod tests {
                 root: Some(sp),
                 taken: Vec::new(),
                 slots: vec![(sp, -8, 0)],
+                indexed: Vec::new(),
             };
             let mut after = before.clone();
             keep_frames_in_values(&mut after.functions, &[info]);
@@ -1147,6 +1508,7 @@ mod tests {
             root: Some(sp),
             taken: Vec::new(),
             slots: vec![(sp, -8, 0)],
+            indexed: Vec::new(),
         };
         let mut after = before.clone();
         keep_frames_in_values(&mut after.functions, &[info]);
@@ -1171,6 +1533,7 @@ mod tests {
             root: Some(sp),
             taken: Vec::new(),
             slots: vec![(sp, -16, 0)],
+            indexed: Vec::new(),
         };
         let mut after = before.clone();
         keep_frames_in_values(&mut after.functions, &[info]);

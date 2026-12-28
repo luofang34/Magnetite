@@ -1962,7 +1962,19 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         instrs: &mut Vec<InstrV2>,
     ) -> Result<PlaceRef<'tcx>, String> {
         self.note_read(place.local)?;
-        self.place_mut(place, env, instrs)
+        self.place_inner(place, env, instrs, true)
+    }
+
+    /// Where `place` lives when a raw pointer is formed from it: dynamic array indexing is
+    /// not recorded for `frame`, because raw pointers may walk across sibling fields.
+    pub(super) fn place_raw(
+        &mut self,
+        place: &Place<'tcx>,
+        env: &HashMap<LocalSlot, u32>,
+        instrs: &mut Vec<InstrV2>,
+    ) -> Result<PlaceRef<'tcx>, String> {
+        self.note_read(place.local)?;
+        self.place_inner(place, env, instrs, false)
     }
 
     /// Where `place`, which is assigned, lives, computing its address when that is in
@@ -1973,11 +1985,21 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         env: &HashMap<LocalSlot, u32>,
         instrs: &mut Vec<InstrV2>,
     ) -> Result<PlaceRef<'tcx>, String> {
+        self.place_inner(place, env, instrs, true)
+    }
+
+    fn place_inner(
+        &mut self,
+        place: &Place<'tcx>,
+        env: &HashMap<LocalSlot, u32>,
+        instrs: &mut Vec<InstrV2>,
+        track_indexed: bool,
+    ) -> Result<PlaceRef<'tcx>, String> {
         let unsupported = || format!("unsupported MIR place projection: {place:?}");
         let decl_ty = self.mono(self.body.local_decls[place.local].ty);
         let mut rest: &[mir::PlaceElem<'tcx>] = place.projection;
         let (mut addr, mut ty, mut len);
-        if let Some(ProjectionElem::Deref) = rest.first() {
+        let track = if let Some(ProjectionElem::Deref) = rest.first() {
             rest = &rest[1..];
             let ptr = self.local_leaves(place.local, env, instrs)?;
             let Some(&(base, _)) = ptr.first() else {
@@ -1986,17 +2008,19 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             addr = MemAddr { base, offset: 0 };
             ty = decl_ty.builtin_deref(true).ok_or_else(unsupported)?;
             len = ptr.get(1).map(|&(len, _)| len);
+            track_indexed && !matches!(decl_ty.kind(), TyKind::RawPtr(..))
         } else if let Some(&in_frame) = self.plan.mem_locals.get(&place.local) {
             addr = self.frame_addr(in_frame, env, instrs)?;
             ty = decl_ty;
             len = None;
+            track_indexed
         } else {
             if let Some(why) = self.unsupported.get(&place.local) {
                 return Err(format!("local {:?}: {why}", place.local));
             }
             let (first, shape) = resolve_leaves(place, &self.shapes)?;
             return Ok(PlaceRef::Leaves { first, shape });
-        }
+        };
 
         let cx = LayoutCx::new(self.tcx, ty::TypingEnv::fully_monomorphized());
         let mut variant: Option<VariantIdx> = None;
@@ -2028,16 +2052,35 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                             let scaled = self.mul_const(instrs, index, stride);
                             addr = match self.consts[scaled as usize] {
                                 Some(c) => addr.at(c),
-                                None => MemAddr {
-                                    base: self.emit_binary(
+                                None => {
+                                    let add = BinOpV2::Add;
+                                    let sum = self.emit_binary(
                                         instrs,
-                                        BinOpV2::Add,
+                                        add,
                                         IntTy::U32,
                                         addr.base,
                                         scaled,
-                                    ),
-                                    offset: addr.offset,
-                                },
+                                    );
+                                    // A checked index stays in its array.
+                                    // Offsets below the stack pointer wrap around.
+                                    let from = addr.offset as i32;
+                                    let bytes = array_len.and_then(|n| n.checked_mul(stride));
+                                    let bytes = bytes.and_then(|bytes| i32::try_from(bytes).ok());
+                                    if track {
+                                        if let Some(to) = bytes.and_then(|b| from.checked_add(b)) {
+                                            self.indexed.push(frame::Indexed {
+                                                sum,
+                                                base: addr.base,
+                                                array: (from, to),
+                                                stride: stride as i32,
+                                            });
+                                        }
+                                    }
+                                    MemAddr {
+                                        base: sum,
+                                        offset: addr.offset,
+                                    }
+                                }
                             };
                         }
                         ProjectionElem::ConstantIndex {

@@ -48,8 +48,10 @@
 //!   nothing calls it.
 //! - A local whose address is taken, an argument passed on the stack: bytes of the frame,
 //!   kept in values afterwards where no address that reaches them leaves the function's
-//!   sight (`frame`). Values and block parameters nothing reads are dropped, and block
-//!   parameters that every edge gives the same value are one (`prune`).
+//!   sight (`frame`). An address indexed into an array of known length reaches that
+//!   array's bytes and no others, the bounds check before it having passed. Values and
+//!   block parameters nothing reads are dropped, and block parameters that every edge
+//!   gives the same value are one (`prune`).
 //! - A loop that constants on the way in count the rounds of, sixteen at most, is written
 //!   out round by round, each with its index a constant (`unroll`): an array it fills is
 //!   then bytes of the frame at known offsets, which `frame` keeps in values.
@@ -1060,6 +1062,8 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
                 prune::drop_unread(f);
                 inline::join_blocks(f, &mut frame::StackInfo::default());
             }
+            // `frame` knows the sum that indexes an array as the lowering wrote it, and
+            // `local` moves constants out from under one: no `frame` comes after this.
             local::share(f);
             prune::drop_unread(f);
         }
@@ -1579,6 +1583,8 @@ struct FnLowerCtx<'a, 'tcx> {
     trap_block_idx: Option<u32>,
     uses_data: bool,
     uses_linear_mem: bool,
+    /// The sums that index an array of known length.
+    indexed: Vec<frame::Indexed>,
 }
 
 impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
@@ -2689,7 +2695,12 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 }
             }
             Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
-                let PlaceRef::Mem { addr, ty, len } = self.place(place, env, instrs)? else {
+                let place_ref = if matches!(rv, Rvalue::RawPtr(..)) {
+                    self.place_raw(place, env, instrs)?
+                } else {
+                    self.place(place, env, instrs)?
+                };
+                let PlaceRef::Mem { addr, ty, len } = place_ref else {
                     return Err(format!("internal error: `{place:?}` has no address"));
                 };
                 let word = int_scalar_info(IntTy::U32);
@@ -3906,6 +3917,7 @@ fn lower_function_mir<'a, 'tcx>(
         trap_block_idx: None,
         uses_data: false,
         uses_linear_mem: false,
+        indexed: Vec::new(),
     };
 
     // 1. What each block reads before assigning it, and what it assigns: a dry run of the
@@ -3918,6 +3930,7 @@ fn lower_function_mir<'a, 'tcx>(
             ctx.lower_block(bb, HashMap::new())?;
             ctx.value_types.clear();
             ctx.consts.clear();
+            ctx.indexed.clear();
         }
         use_before_def.insert(bb, ctx.dry.take().unwrap_or_default());
         block_defs.insert(bb, std::mem::take(&mut ctx.defs));
@@ -4103,6 +4116,7 @@ fn lower_function_mir<'a, 'tcx>(
         root,
         taken: Vec::new(),
         slots: plan.slots.iter().filter_map(slot).collect(),
+        indexed: ctx.indexed,
     };
 
     Ok(LoweredFn {
