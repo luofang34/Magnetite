@@ -589,6 +589,11 @@ impl ArithHelpers {
         }
     }
 
+    /// Index of `function`, a generated function that joins the helpers under `name`.
+    pub fn add(&mut self, function: FunctionV2, name: String, params: Vec<IntTy>) -> u32 {
+        self.push(function, name, params)
+    }
+
     fn push(&mut self, mut function: FunctionV2, name: String, params: Vec<IntTy>) -> u32 {
         // Dots cannot occur in an ordinary Rust `item_name`, so these names cannot
         // collide with a user function while staying valid printable-ASCII MiniIR names.

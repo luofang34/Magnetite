@@ -2479,6 +2479,46 @@ pub fn scratch_overflow_caller(x: u64) -> u64 {
 
 #[test]
 fn rustc_bridge_unsize_array_and_reject_unsound_cases() {
+    let unsize_src = r#"#![no_std]
+trait Foo {
+    fn val(&self) -> u32;
+}
+struct Other(u32);
+impl Foo for Other {
+    fn val(&self) -> u32 { self.0 ^ 0xDEAD }
+}
+impl Foo for [u32; 1] {
+    fn val(&self) -> u32 { self[0].wrapping_add(1) }
+}
+#[inline(never)]
+fn call(f: &dyn Foo) -> u32 {
+    f.val()
+}
+pub fn unsize_array_to_dyn(flag: u32) -> u32 {
+    let o = Other(10);
+    let a = [10u32; 1];
+    let r: &dyn Foo = if flag == 0 { &o } else { &a };
+    call(r)
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(unsize_src, "2", &[], &[]).unwrap();
+    assert_eq!(eval_fn(&m, "unsize_array_to_dyn", &[0]).0, 10 ^ 0xDEAD);
+    assert_eq!(eval_fn(&m, "unsize_array_to_dyn", &[1]).0, 11);
+
+    let align_src = r#"#![no_std]
+trait T { fn f(&self) -> u32; }
+impl T for u32 { fn f(&self) -> u32 { *self } }
+pub fn bad_align() -> usize {
+    let x = 1u32;
+    let d: &dyn T = &x;
+    core::mem::align_of_val(d)
+}
+"#;
+    assert!(
+        compile_inline_rust_with_env(align_src, "2", &[], &[]).is_err(),
+        "align_of_val on &dyn Trait must be rejected"
+    );
+
     let packed_src = r#"#![no_std]
 #[repr(packed)]
 pub struct Packed {
