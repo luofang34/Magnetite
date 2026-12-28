@@ -2336,6 +2336,71 @@ fn eval_fn(m: &magnetite_ir_v2::ModuleV2, name: &str, args: &[u64]) -> (u64, Vec
 }
 
 #[test]
+fn rustc_bridge_memory_ret_aliasing_and_transmute_and_locals() {
+    let alias_src = r#"#![no_std]
+#[inline(never)]
+fn swap_halves(a: &[[u32; 2]; 2]) -> [[u32; 2]; 2] {
+    [a[1], a[0]]
+}
+
+#[inline(never)]
+fn swap_by_val(a: [[u32; 2]; 2]) -> [[u32; 2]; 2] {
+    [a[1], a[0]]
+}
+
+pub fn alias_ref() -> u32 {
+    let mut x = [[1u32, 2], [3, 4]];
+    x = swap_halves(&x);
+    x[0][0] * 1000 + x[0][1] * 100 + x[1][0] * 10 + x[1][1]
+}
+
+pub fn alias_raw() -> u32 {
+    let mut x = [[1u32, 2], [3, 4]];
+    let p: *mut [[u32; 2]; 2] = &mut x;
+    unsafe { *p = swap_halves(&*p); }
+    x[0][0] * 1000 + x[0][1] * 100 + x[1][0] * 10 + x[1][1]
+}
+
+pub fn alias_val() -> u32 {
+    let mut x = [[1u32, 2], [3, 4]];
+    x = swap_by_val(x);
+    x[0][0] * 1000 + x[0][1] * 100 + x[1][0] * 10 + x[1][1]
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(alias_src, "2", &[], &[]).unwrap();
+    assert_eq!(eval_fn(&m, "alias_ref", &[]).0, 3412);
+    assert_eq!(eval_fn(&m, "alias_raw", &[]).0, 3412);
+    assert_eq!(eval_fn(&m, "alias_val", &[]).0, 3412);
+
+    let transmute_src = r#"#![no_std]
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Src { a: u32, b: u32, c: u64 }
+
+#[derive(Copy, Clone)]
+struct Dst { a: u32, b: u32, c: u64 }
+
+#[inline(never)]
+fn scratch_inner(s: Src) -> u64 {
+    let _small: u16 = unsafe { core::mem::transmute((1u8, 2u8)) };
+    let d: Dst = unsafe { core::mem::transmute(s) };
+    d.c
+}
+
+pub fn scratch_overflow_caller(x: u64) -> u64 {
+    let guard = [x, x];
+    let _ = scratch_inner(Src { a: 0x1111_1111, b: 0x2222_2222, c: 0xDEAD_BEEF_CAFE_BABE });
+    guard[0]
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(transmute_src, "0", &[], &[]).unwrap();
+    assert_eq!(
+        eval_fn(&m, "scratch_overflow_caller", &[0x1234_5678_9ABC_DEF0]).0,
+        0x1234_5678_9ABC_DEF0
+    );
+}
+
+#[test]
 fn rustc_bridge_unsize_array_and_reject_unsound_cases() {
     let packed_src = r#"#![no_std]
 #[repr(packed)]
