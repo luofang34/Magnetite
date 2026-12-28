@@ -1,13 +1,14 @@
-//! Software integer arithmetic expressed as ordinary MiniIR v2 CFG/SSA functions.
+//! Software integer arithmetic and memory copies expressed as ordinary MiniIR v2 CFG/SSA
+//! functions.
 //!
 //! These helpers deliberately use only existing MiniIR v2 operations
-//! (`Const`/`Binary`/`Jump`/`BrIf`/`Return`). Consequently they require no codec
-//! changes, no optimizer-interface changes, and remain covered by both verified
+//! (`Const`/`Binary`/`Load`/`Store`/`Jump`/`BrIf`/`Return`). Consequently they require no
+//! codec changes, no optimizer-interface changes, and remain covered by both verified
 //! backend gates (Gate 1 `validate_ir_opt`, Gate 2 `validate_rv32i_v2`).
 //!
-//! `UDiv` and `URem` have a nonzero-divisor precondition. The MIR lowering guards
-//! them either via Rust's `Assert` check lowered to `TermV2::Trap` (dynamic divisors)
-//! or via MIR optimization having proved the divisor nonzero (constant divisors).
+//! `UDiv` and `URem` trap on a zero divisor. The MIR lowering reaches them after Rust's
+//! `Assert` check lowered to `TermV2::Trap` (dynamic divisors) or after MIR optimization
+//! has proved the divisor nonzero (constant divisors).
 //!
 //! Every helper is `O(width)` in executed instructions and is bit-exact modulo
 //! `2^width`, which is exactly the semantics of `wrapping_mul`, `unchecked_mul`,
@@ -15,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use magnetite_ir_v2::{BinOpV2, BlockV2, FunctionV2, InstrV2, IntTy, TermV2};
+use magnetite_ir_v2::{BinOpV2, BlockV2, FunctionV2, InstrV2, IntTy, MemWidth, TermV2};
 
 /// The integer helper families generated on demand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -113,219 +114,63 @@ impl Builder {
     }
 }
 
-/// Modular shift-and-add multiplication: `result = sum over set rhs bits of (lhs << bit)`.
+/// Modular shift-and-add multiplication: `result = sum over set bits of one factor of the
+/// other factor shifted to that bit`.
 ///
-/// The shifted `lhs` is carried in a block parameter and doubled each iteration, so no
-/// variable-distance shift is needed and every intermediate product is already reduced
-/// modulo `2^width`.
+/// One factor is doubled and the other halved each iteration, so no variable-distance shift
+/// is needed, every intermediate product is already reduced modulo `2^width`, and the loop
+/// ends at the highest set bit of the halved factor, which is the smaller of the two.
 fn build_mul(ty: IntTy) -> FunctionV2 {
     let mut b = Builder::new(ty);
 
+    // 0: the smaller factor counts the iterations.
     let mut entry = Vec::new();
-    let initial_result = b.konst(&mut entry, 0);
-    let initial_bit = b.konst(&mut entry, 0);
+    let swap = b.bin(&mut entry, BinOpV2::LtU, 0, 1);
+    let entry_term = TermV2::BrIf {
+        cond: swap,
+        then_target: 1,
+        then_args: vec![1, 0],
+        else_target: 1,
+        else_args: vec![0, 1],
+    };
 
-    // 1: loop header — (result, bit, lhs, rhs).
-    let header = b.params(4);
-    let mut header_instrs = Vec::new();
-    let width = b.konst(&mut header_instrs, ty.bit_width() as u64);
-    let more = b.bin(&mut header_instrs, BinOpV2::LtU, header[1], width);
-    let header_term = TermV2::BrIf {
+    // 1: (doubled, halved).
+    let start = b.params(2);
+    let mut start_instrs = Vec::new();
+    let zero = b.konst(&mut start_instrs, 0);
+    let more = b.bin(&mut start_instrs, BinOpV2::Ne, start[1], zero);
+    let start_term = TermV2::BrIf {
         cond: more,
         then_target: 2,
-        then_args: header.clone(),
-        else_target: 6,
-        else_args: vec![header[0]],
+        then_args: vec![zero, start[0], start[1]],
+        else_target: 3,
+        else_args: vec![zero],
     };
 
-    // 2: test the low bit of `rhs`.
-    let body = b.params(4);
+    // 2: one bit of the halved factor — (result, doubled, halved).
+    let body = b.params(3);
     let mut body_instrs = Vec::new();
     let one = b.konst(&mut body_instrs, 1);
-    let low_bit = b.bin(&mut body_instrs, BinOpV2::And, body[3], one);
+    let zero = b.konst(&mut body_instrs, 0);
+    let low_bit = b.bin(&mut body_instrs, BinOpV2::And, body[2], one);
+    // All ones where the bit is set.
+    let mask = b.bin(&mut body_instrs, BinOpV2::Sub, zero, low_bit);
+    let term = b.bin(&mut body_instrs, BinOpV2::And, body[1], mask);
+    let sum = b.bin(&mut body_instrs, BinOpV2::Add, body[0], term);
+    let doubled = b.bin(&mut body_instrs, BinOpV2::Shl, body[1], one);
+    let halved = b.bin(&mut body_instrs, BinOpV2::ShrU, body[2], one);
+    let more = b.bin(&mut body_instrs, BinOpV2::Ne, halved, zero);
     let body_term = TermV2::BrIf {
-        cond: low_bit,
-        then_target: 3,
-        then_args: body.clone(),
-        else_target: 4,
-        else_args: body.clone(),
+        cond: more,
+        then_target: 2,
+        then_args: vec![sum, doubled, halved],
+        else_target: 3,
+        else_args: vec![sum],
     };
 
-    // 3: accumulate the current shifted `lhs`.
-    let add = b.params(4);
-    let mut add_instrs = Vec::new();
-    let sum = b.bin(&mut add_instrs, BinOpV2::Add, add[0], add[2]);
-
-    // 4: skip this bit.
-    let skip = b.params(4);
-
-    // 5: advance to the next bit.
-    let tail = b.params(4);
-    let mut tail_instrs = Vec::new();
-    let one = b.konst(&mut tail_instrs, 1);
-    let next_bit = b.bin(&mut tail_instrs, BinOpV2::Add, tail[1], one);
-    let next_lhs = b.bin(&mut tail_instrs, BinOpV2::Shl, tail[2], one);
-    let next_rhs = b.bin(&mut tail_instrs, BinOpV2::ShrU, tail[3], one);
-
-    // 6: return the accumulator.
+    // 3: return the accumulator.
     let ret = b.params(1);
     let return_value = ret[0];
-
-    FunctionV2 {
-        name: Vec::new(),
-        value_types: b.value_types,
-        param_count: 2,
-        ret_ty: ty,
-        blocks: vec![
-            BlockV2 {
-                params: vec![0, 1],
-                instrs: entry,
-                term: TermV2::Jump {
-                    target: 1,
-                    args: vec![initial_result, initial_bit, 0, 1],
-                },
-            },
-            BlockV2 {
-                params: header,
-                instrs: header_instrs,
-                term: header_term,
-            },
-            BlockV2 {
-                params: body,
-                instrs: body_instrs,
-                term: body_term,
-            },
-            BlockV2 {
-                params: add.clone(),
-                instrs: add_instrs,
-                term: TermV2::Jump {
-                    target: 5,
-                    args: vec![sum, add[1], add[2], add[3]],
-                },
-            },
-            BlockV2 {
-                params: skip.clone(),
-                instrs: Vec::new(),
-                term: TermV2::Jump {
-                    target: 5,
-                    args: skip,
-                },
-            },
-            BlockV2 {
-                params: tail.clone(),
-                instrs: tail_instrs,
-                term: TermV2::Jump {
-                    target: 1,
-                    args: vec![tail[0], next_bit, next_lhs, next_rhs],
-                },
-            },
-            BlockV2 {
-                params: ret,
-                instrs: Vec::new(),
-                term: TermV2::Return { val: return_value },
-            },
-        ],
-    }
-}
-
-/// Restoring division/remainder over `width` bits.
-///
-/// Loop parameters are `(quotient, partial_remainder, remaining, lhs, rhs)`. Each
-/// iteration consumes the next bit of `lhs` (index `remaining - 1`), shifts the
-/// partial remainder left, and subtracts the divisor when the (possibly wrapped)
-/// remainder is provably at least the divisor:
-///
-/// - if the old remainder had its top bit set then the exact mathematical value
-///   `2 * r + bit` is `>= 2^width > rhs`, so the subtraction is unconditional and
-///   modular arithmetic already yields the exact reduced remainder;
-/// - otherwise `2 * r + bit` did not wrap and a plain unsigned compare decides.
-///
-/// The divisor must be nonzero: with `rhs == 0` the helper computes garbage instead
-/// of trapping, so the MIR lowering only emits it after the division panic check
-/// has been elided.
-fn build_div_rem(ty: IntTy, remainder: bool) -> FunctionV2 {
-    let mut b = Builder::new(ty);
-
-    let mut entry = Vec::new();
-    let initial_q = b.konst(&mut entry, 0);
-    let initial_r = b.konst(&mut entry, 0);
-    let initial_remaining = b.konst(&mut entry, ty.bit_width() as u64);
-    let entry_term = TermV2::Jump {
-        target: 1,
-        args: vec![initial_q, initial_r, initial_remaining, 0, 1],
-    };
-
-    // 1: loop header — (q, r, remaining, lhs, rhs).
-    let header = b.params(5);
-    let mut header_instrs = Vec::new();
-    let zero = b.konst(&mut header_instrs, 0);
-    let finished = b.bin(&mut header_instrs, BinOpV2::Eq, header[2], zero);
-    let header_term = TermV2::BrIf {
-        cond: finished,
-        then_target: 6,
-        then_args: vec![header[0], header[1]],
-        else_target: 2,
-        else_args: header.clone(),
-    };
-
-    // 2: shift the next `lhs` bit into the partial remainder.
-    let body = b.params(5);
-    let mut body_instrs = Vec::new();
-    let one = b.konst(&mut body_instrs, 1);
-    let bit_index = b.bin(&mut body_instrs, BinOpV2::Sub, body[2], one);
-    let lhs_bit = b.bin(&mut body_instrs, BinOpV2::ShrU, body[3], bit_index);
-    let lhs_bit = b.bin(&mut body_instrs, BinOpV2::And, lhs_bit, one);
-    let shifted_r = b.bin(&mut body_instrs, BinOpV2::Shl, body[1], one);
-    let shifted_r = b.bin(&mut body_instrs, BinOpV2::Or, shifted_r, lhs_bit);
-    let top_shift = b.konst(&mut body_instrs, ty.bit_width() as u64 - 1);
-    let old_top = b.bin(&mut body_instrs, BinOpV2::ShrU, body[1], top_shift);
-    let shifted_args = vec![body[0], shifted_r, body[2], body[3], body[4]];
-    let body_term = TermV2::BrIf {
-        cond: old_top,
-        then_target: 4,
-        then_args: shifted_args.clone(),
-        else_target: 3,
-        else_args: shifted_args,
-    };
-
-    // 3: plain unsigned compare of the unwrapped remainder against the divisor.
-    let compare = b.params(5);
-    let mut compare_instrs = Vec::new();
-    let ge = b.bin(&mut compare_instrs, BinOpV2::GeU, compare[1], compare[4]);
-    let compare_term = TermV2::BrIf {
-        cond: ge,
-        then_target: 4,
-        then_args: compare.clone(),
-        else_target: 5,
-        else_args: compare.clone(),
-    };
-
-    // 4: subtract the divisor and set the corresponding quotient bit.
-    let sub = b.params(5);
-    let mut sub_instrs = Vec::new();
-    let new_r = b.bin(&mut sub_instrs, BinOpV2::Sub, sub[1], sub[4]);
-    let one = b.konst(&mut sub_instrs, 1);
-    let bit_index = b.bin(&mut sub_instrs, BinOpV2::Sub, sub[2], one);
-    let quotient_bit = b.bin(&mut sub_instrs, BinOpV2::Shl, one, bit_index);
-    let new_q = b.bin(&mut sub_instrs, BinOpV2::Or, sub[0], quotient_bit);
-    let sub_term = TermV2::Jump {
-        target: 1,
-        args: vec![new_q, new_r, bit_index, sub[3], sub[4]],
-    };
-
-    // 5: keep the shifted remainder and advance to the next bit.
-    let keep = b.params(5);
-    let mut keep_instrs = Vec::new();
-    let one = b.konst(&mut keep_instrs, 1);
-    let bit_index = b.bin(&mut keep_instrs, BinOpV2::Sub, keep[2], one);
-    let keep_term = TermV2::Jump {
-        target: 1,
-        args: vec![keep[0], keep[1], bit_index, keep[3], keep[4]],
-    };
-
-    // 6: return the quotient or the remainder.
-    let ret = b.params(2);
-    let returned_value = if remainder { ret[1] } else { ret[0] };
 
     FunctionV2 {
         name: Vec::new(),
@@ -339,9 +184,9 @@ fn build_div_rem(ty: IntTy, remainder: bool) -> FunctionV2 {
                 term: entry_term,
             },
             BlockV2 {
-                params: header,
-                instrs: header_instrs,
-                term: header_term,
+                params: start,
+                instrs: start_instrs,
+                term: start_term,
             },
             BlockV2 {
                 params: body,
@@ -349,33 +194,376 @@ fn build_div_rem(ty: IntTy, remainder: bool) -> FunctionV2 {
                 term: body_term,
             },
             BlockV2 {
-                params: compare,
-                instrs: compare_instrs,
-                term: compare_term,
-            },
-            BlockV2 {
-                params: sub.clone(),
-                instrs: sub_instrs,
-                term: sub_term,
-            },
-            BlockV2 {
-                params: keep.clone(),
-                instrs: keep_instrs,
-                term: keep_term,
-            },
-            BlockV2 {
                 params: ret,
                 instrs: Vec::new(),
-                term: TermV2::Return {
-                    val: returned_value,
-                },
+                term: TermV2::Return { val: return_value },
             },
         ],
     }
 }
 
-/// Lazily generated, cached `MiniIR v2` arithmetic helpers appended after all
-/// user functions of the module being lowered.
+/// Restoring division/remainder that only visits the quotient bits that can be set.
+///
+/// The divisor is first shifted up while it stays at most half the dividend, by an eighth of
+/// the width at a time and then by a bit at a time, with `bit` following it from one: `rhs << k <= lhs` for the
+/// largest such `k`, and `bit = 1 << k`. Neither shift overflows, since the shifted divisor
+/// is never above the dividend. From there each iteration subtracts the divisor where it
+/// fits, records `bit` in the quotient, and halves both, down to the divisor itself.
+///
+/// A zero divisor traps: Rust's own check comes first wherever it is needed, and the first
+/// loop would not end.
+fn build_div_rem(ty: IntTy, remainder: bool) -> FunctionV2 {
+    const TRAP: u32 = 1;
+    const ALIGN_BYTES: u32 = 2;
+    const ALIGN_BITS: u32 = 4;
+    const DIVIDE: u32 = 6;
+    const RETURN: u32 = 9;
+
+    let mut b = Builder::new(ty);
+    let mut blocks = Vec::new();
+
+    // 0: (lhs, rhs).
+    let mut entry = Vec::new();
+    let zero = b.konst(&mut entry, 0);
+    let one = b.konst(&mut entry, 1);
+    let no_divisor = b.bin(&mut entry, BinOpV2::Eq, 1, zero);
+    blocks.push(BlockV2 {
+        params: vec![0, 1],
+        instrs: entry,
+        term: TermV2::BrIf {
+            cond: no_divisor,
+            then_target: TRAP,
+            then_args: Vec::new(),
+            else_target: ALIGN_BYTES,
+            else_args: vec![0, 1, one],
+        },
+    });
+    blocks.push(BlockV2 {
+        params: Vec::new(),
+        instrs: Vec::new(),
+        term: TermV2::Trap,
+    });
+
+    // 2..=5: shift `(rhs, bit)` up by `step` while `rhs <= lhs >> step` — (lhs, rhs, bit).
+    let steps = [u64::from(ty.bit_width()) / 8, 1];
+    for (step, header) in steps.into_iter().zip([ALIGN_BYTES, ALIGN_BITS]) {
+        let at = b.params(3);
+        let mut instrs = Vec::new();
+        let by = b.konst(&mut instrs, step);
+        let limit = b.bin(&mut instrs, BinOpV2::ShrU, at[0], by);
+        let fits = b.bin(&mut instrs, BinOpV2::LeU, at[1], limit);
+        let done_args = if header == ALIGN_BYTES {
+            at.clone()
+        } else {
+            let quotient = b.konst(&mut instrs, 0);
+            vec![at[0], at[1], at[2], quotient]
+        };
+        blocks.push(BlockV2 {
+            params: at.clone(),
+            instrs,
+            term: TermV2::BrIf {
+                cond: fits,
+                then_target: header + 1,
+                then_args: at,
+                else_target: header + 2,
+                else_args: done_args,
+            },
+        });
+        let at = b.params(3);
+        let mut instrs = Vec::new();
+        let by = b.konst(&mut instrs, step);
+        let rhs = b.bin(&mut instrs, BinOpV2::Shl, at[1], by);
+        let bit = b.bin(&mut instrs, BinOpV2::Shl, at[2], by);
+        blocks.push(BlockV2 {
+            params: at.clone(),
+            instrs,
+            term: TermV2::Jump {
+                target: header,
+                args: vec![at[0], rhs, bit],
+            },
+        });
+    }
+
+    // 6: one quotient bit — (lhs, rhs, bit, quotient).
+    let at = b.params(4);
+    let mut instrs = Vec::new();
+    let fits = b.bin(&mut instrs, BinOpV2::GeU, at[0], at[1]);
+    blocks.push(BlockV2 {
+        params: at.clone(),
+        instrs,
+        term: TermV2::BrIf {
+            cond: fits,
+            then_target: DIVIDE + 1,
+            then_args: at.clone(),
+            else_target: DIVIDE + 2,
+            else_args: at,
+        },
+    });
+
+    // 7: subtract the divisor and record the bit.
+    let at = b.params(4);
+    let mut instrs = Vec::new();
+    let lhs = b.bin(&mut instrs, BinOpV2::Sub, at[0], at[1]);
+    let quotient = b.bin(&mut instrs, BinOpV2::Or, at[3], at[2]);
+    blocks.push(BlockV2 {
+        params: at.clone(),
+        instrs,
+        term: TermV2::Jump {
+            target: DIVIDE + 2,
+            args: vec![lhs, at[1], at[2], quotient],
+        },
+    });
+
+    // 8: the next bit down, if there is one.
+    let at = b.params(4);
+    let mut instrs = Vec::new();
+    let one = b.konst(&mut instrs, 1);
+    let zero = b.konst(&mut instrs, 0);
+    let rhs = b.bin(&mut instrs, BinOpV2::ShrU, at[1], one);
+    let bit = b.bin(&mut instrs, BinOpV2::ShrU, at[2], one);
+    let more = b.bin(&mut instrs, BinOpV2::Ne, bit, zero);
+    blocks.push(BlockV2 {
+        params: at.clone(),
+        instrs,
+        term: TermV2::BrIf {
+            cond: more,
+            then_target: DIVIDE,
+            then_args: vec![at[0], rhs, bit, at[3]],
+            else_target: RETURN,
+            else_args: vec![at[3], at[0]],
+        },
+    });
+
+    // 9: return the quotient or what is left of the dividend.
+    let ret = b.params(2);
+    let returned_value = if remainder { ret[1] } else { ret[0] };
+    blocks.push(BlockV2 {
+        params: ret,
+        instrs: Vec::new(),
+        term: TermV2::Return {
+            val: returned_value,
+        },
+    });
+
+    FunctionV2 {
+        name: Vec::new(),
+        value_types: b.value_types,
+        param_count: 2,
+        ret_ty: ty,
+        blocks,
+    }
+}
+
+/// `copy(dst, src, count)`: copies `count` chunks of `width` from `src` to `dst`, lowest
+/// address first, and returns zero.
+///
+/// With `dst` above `src` and the ranges overlapping, the chunks between the two addresses
+/// repeat through the destination, which is how an array is filled with its first element.
+fn build_copy(width: MemWidth) -> FunctionV2 {
+    let ty = IntTy::U32;
+    let chunk_ty = unsigned_ty(width.bits());
+    let mut b = Builder::new(ty);
+    let entry = vec![0, 1, b.val(ty)];
+
+    // 1: loop header — (dst, src, count).
+    let header = b.params(3);
+    let mut header_instrs = Vec::new();
+    let zero = b.konst(&mut header_instrs, 0);
+    let more = b.bin(&mut header_instrs, BinOpV2::Ne, header[2], zero);
+
+    // 2: copy one chunk.
+    let body = b.params(3);
+    let mut body_instrs = Vec::new();
+    let chunk = b.val(chunk_ty);
+    body_instrs.push(InstrV2::Load {
+        dst: chunk,
+        width,
+        signed: false,
+        dst_ty: chunk_ty,
+        addr: body[1],
+    });
+    body_instrs.push(InstrV2::Store {
+        width,
+        addr: body[0],
+        val: chunk,
+    });
+    let step = b.konst(&mut body_instrs, u64::from(width.bytes()));
+    let next_dst = b.bin(&mut body_instrs, BinOpV2::Add, body[0], step);
+    let next_src = b.bin(&mut body_instrs, BinOpV2::Add, body[1], step);
+    let one = b.konst(&mut body_instrs, 1);
+    let next_count = b.bin(&mut body_instrs, BinOpV2::Sub, body[2], one);
+
+    // 3: done.
+    let mut done_instrs = Vec::new();
+    let result = b.konst(&mut done_instrs, 0);
+
+    FunctionV2 {
+        name: Vec::new(),
+        value_types: b.value_types,
+        param_count: 3,
+        ret_ty: ty,
+        blocks: vec![
+            BlockV2 {
+                params: entry.clone(),
+                instrs: Vec::new(),
+                term: TermV2::Jump {
+                    target: 1,
+                    args: entry,
+                },
+            },
+            BlockV2 {
+                params: header.clone(),
+                instrs: header_instrs,
+                term: TermV2::BrIf {
+                    cond: more,
+                    then_target: 2,
+                    then_args: header,
+                    else_target: 3,
+                    else_args: Vec::new(),
+                },
+            },
+            BlockV2 {
+                params: body,
+                instrs: body_instrs,
+                term: TermV2::Jump {
+                    target: 1,
+                    args: vec![next_dst, next_src, next_count],
+                },
+            },
+            BlockV2 {
+                params: Vec::new(),
+                instrs: done_instrs,
+                term: TermV2::Return { val: result },
+            },
+        ],
+    }
+}
+
+/// `move(dst, src, count)`: copies `count` chunks of `width` from `src` to `dst` as if
+/// through a buffer, whichever way the ranges overlap, and returns zero.
+fn build_move(width: MemWidth) -> FunctionV2 {
+    let ty = IntTy::U32;
+    let chunk_ty = unsigned_ty(width.bits());
+    let mut b = Builder::new(ty);
+    let entry = vec![0, 1, b.val(ty)];
+    let copy_chunk = |b: &mut Builder, instrs: &mut Vec<InstrV2>, dst: u32, src: u32| {
+        let chunk = b.val(chunk_ty);
+        instrs.push(InstrV2::Load {
+            dst: chunk,
+            width,
+            signed: false,
+            dst_ty: chunk_ty,
+            addr: src,
+        });
+        instrs.push(InstrV2::Store {
+            width,
+            addr: dst,
+            val: chunk,
+        });
+    };
+
+    // 0: a destination below the source is copied lowest address first.
+    let mut entry_instrs = Vec::new();
+    let upward = b.bin(&mut entry_instrs, BinOpV2::LtU, entry[0], entry[1]);
+
+    // 1: upward loop header — (dst, src, count).
+    let up = b.params(3);
+    let mut up_instrs = Vec::new();
+    let zero = b.konst(&mut up_instrs, 0);
+    let up_more = b.bin(&mut up_instrs, BinOpV2::Ne, up[2], zero);
+
+    // 2: copy one chunk and step up.
+    let up_body = b.params(3);
+    let mut up_body_instrs = Vec::new();
+    copy_chunk(&mut b, &mut up_body_instrs, up_body[0], up_body[1]);
+    let step = b.konst(&mut up_body_instrs, u64::from(width.bytes()));
+    let up_dst = b.bin(&mut up_body_instrs, BinOpV2::Add, up_body[0], step);
+    let up_src = b.bin(&mut up_body_instrs, BinOpV2::Add, up_body[1], step);
+    let one = b.konst(&mut up_body_instrs, 1);
+    let up_count = b.bin(&mut up_body_instrs, BinOpV2::Sub, up_body[2], one);
+
+    // 3: done.
+    let mut done_instrs = Vec::new();
+    let result = b.konst(&mut done_instrs, 0);
+
+    // 4: the downward loop starts past the last chunk of both ranges.
+    let ends = b.params(3);
+    let mut ends_instrs = Vec::new();
+    let shift = b.konst(&mut ends_instrs, u64::from(width.bytes().trailing_zeros()));
+    let len = b.bin(&mut ends_instrs, BinOpV2::Shl, ends[2], shift);
+    let dst_end = b.bin(&mut ends_instrs, BinOpV2::Add, ends[0], len);
+    let src_end = b.bin(&mut ends_instrs, BinOpV2::Add, ends[1], len);
+
+    // 5: downward loop header — (dst, src, count).
+    let down = b.params(3);
+    let mut down_instrs = Vec::new();
+    let zero = b.konst(&mut down_instrs, 0);
+    let down_more = b.bin(&mut down_instrs, BinOpV2::Ne, down[2], zero);
+
+    // 6: step down and copy one chunk.
+    let down_body = b.params(3);
+    let mut down_body_instrs = Vec::new();
+    let step = b.konst(&mut down_body_instrs, u64::from(width.bytes()));
+    let down_dst = b.bin(&mut down_body_instrs, BinOpV2::Sub, down_body[0], step);
+    let down_src = b.bin(&mut down_body_instrs, BinOpV2::Sub, down_body[1], step);
+    copy_chunk(&mut b, &mut down_body_instrs, down_dst, down_src);
+    let one = b.konst(&mut down_body_instrs, 1);
+    let down_count = b.bin(&mut down_body_instrs, BinOpV2::Sub, down_body[2], one);
+
+    let jump = |target: u32, args: Vec<u32>| TermV2::Jump { target, args };
+    let loop_or_done = |cond: u32, body: u32, args: Vec<u32>| TermV2::BrIf {
+        cond,
+        then_target: body,
+        then_args: args,
+        else_target: 3,
+        else_args: Vec::new(),
+    };
+    let block = |params: Vec<u32>, instrs: Vec<InstrV2>, term: TermV2| BlockV2 {
+        params,
+        instrs,
+        term,
+    };
+    FunctionV2 {
+        name: Vec::new(),
+        value_types: b.value_types,
+        param_count: 3,
+        ret_ty: ty,
+        blocks: vec![
+            block(
+                entry.clone(),
+                entry_instrs,
+                TermV2::BrIf {
+                    cond: upward,
+                    then_target: 1,
+                    then_args: entry.clone(),
+                    else_target: 4,
+                    else_args: entry,
+                },
+            ),
+            block(up.clone(), up_instrs, loop_or_done(up_more, 2, up)),
+            block(
+                up_body,
+                up_body_instrs,
+                jump(1, vec![up_dst, up_src, up_count]),
+            ),
+            block(Vec::new(), done_instrs, TermV2::Return { val: result }),
+            block(
+                ends.clone(),
+                ends_instrs,
+                jump(5, vec![dst_end, src_end, ends[2]]),
+            ),
+            block(down.clone(), down_instrs, loop_or_done(down_more, 6, down)),
+            block(
+                down_body,
+                down_body_instrs,
+                jump(5, vec![down_dst, down_src, down_count]),
+            ),
+        ],
+    }
+}
+
+/// Lazily generated, cached `MiniIR v2` helpers appended after all user functions of the
+/// module being lowered.
 pub struct ArithHelpers {
     first_index: u32,
     functions: Vec<FunctionV2>,
@@ -383,6 +571,7 @@ pub struct ArithHelpers {
     param_types: Vec<Vec<IntTy>>,
     ret_types: Vec<IntTy>,
     indices: HashMap<(ArithKind, u32), u32>,
+    copies: HashMap<(u32, bool), u32>,
 }
 
 impl ArithHelpers {
@@ -396,7 +585,44 @@ impl ArithHelpers {
             param_types: Vec::new(),
             ret_types: Vec::new(),
             indices: HashMap::new(),
+            copies: HashMap::new(),
         }
+    }
+
+    /// Index of `function`, a generated function that joins the helpers under `name`.
+    pub fn add(&mut self, function: FunctionV2, name: String, params: Vec<IntTy>) -> u32 {
+        self.push(function, name, params)
+    }
+
+    fn push(&mut self, mut function: FunctionV2, name: String, params: Vec<IntTy>) -> u32 {
+        // Dots cannot occur in an ordinary Rust `item_name`, so these names cannot
+        // collide with a user function while staying valid printable-ASCII MiniIR names.
+        function.name = name.as_bytes().to_vec();
+        let index = self.first_index + self.functions.len() as u32;
+        self.ret_types.push(function.ret_ty);
+        self.functions.push(function);
+        self.names.push(name);
+        self.param_types.push(params);
+        index
+    }
+
+    /// Index of the helper that copies chunks of `width`, generating it on first use:
+    /// `build_move` when the ranges may overlap either way, else `build_copy`.
+    pub fn copy(&mut self, width: MemWidth, overlapping: bool) -> u32 {
+        let key = (width.bits(), overlapping);
+        if let Some(&index) = self.copies.get(&key) {
+            return index;
+        }
+        let (function, operation) = if overlapping {
+            (build_move(width), "move")
+        } else {
+            (build_copy(width), "copy")
+        };
+        let chunk = ty_name(unsigned_ty(width.bits()));
+        let name = format!("magnetite.internal.{operation}.{chunk}");
+        let index = self.push(function, name, vec![IntTy::U32; 3]);
+        self.copies.insert(key, index);
+        index
     }
 
     /// Index of the `kind`/`bits` helper, generating it on first use.
@@ -406,7 +632,7 @@ impl ArithHelpers {
             return index;
         }
         let ty = unsigned_ty(bits);
-        let mut function = match kind {
+        let function = match kind {
             ArithKind::Mul => build_mul(ty),
             ArithKind::UDiv => build_div_rem(ty, false),
             ArithKind::URem => build_div_rem(ty, true),
@@ -416,15 +642,8 @@ impl ArithHelpers {
             ArithKind::UDiv => "udiv",
             ArithKind::URem => "urem",
         };
-        // Dots cannot occur in an ordinary Rust `item_name`, so these names cannot
-        // collide with a user function while staying valid printable-ASCII MiniIR names.
         let name = format!("magnetite.internal.{operation}.{}", ty_name(ty));
-        function.name = name.as_bytes().to_vec();
-        let index = self.first_index + self.functions.len() as u32;
-        self.functions.push(function);
-        self.names.push(name);
-        self.param_types.push(vec![ty, ty]);
-        self.ret_types.push(ty);
+        let index = self.push(function, name, vec![ty, ty]);
         self.indices.insert(key, index);
         index
     }
@@ -439,7 +658,10 @@ impl ArithHelpers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use magnetite_ir_v2::{eval_v2_module, validate_v2_module, ModuleV2, MINI_IR_V2_VERSION};
+    use magnetite_ir_v2::{
+        eval_v2_module, validate_v2_module, EvalErrorV2, ModuleV2, MINI_IR_V2_FEATURE_TRAP,
+        MINI_IR_V2_VERSION,
+    };
 
     /// Generous fuel: the widest helper runs 64 iterations of at most ~16 instructions.
     const FUEL: u32 = 100_000;
@@ -454,7 +676,7 @@ mod tests {
         assert_eq!(ret_types, vec![unsigned_for(ty)]);
         let module = ModuleV2 {
             version: MINI_IR_V2_VERSION,
-            feature_flags: 0,
+            feature_flags: MINI_IR_V2_FEATURE_TRAP,
             mem_size: 0,
             entry_func: idx,
             functions,
@@ -585,7 +807,7 @@ mod tests {
         all_funcs.append(&mut functions);
         let module = ModuleV2 {
             version: MINI_IR_V2_VERSION,
-            feature_flags: 0,
+            feature_flags: MINI_IR_V2_FEATURE_TRAP,
             mem_size: 0,
             entry_func: 0,
             functions: all_funcs,
@@ -628,6 +850,101 @@ mod tests {
         };
         assert_eq!(q, (exp_q as u64) & mask, "SDiv/{a} / {b} @ {}", ty.bit_width());
         assert_eq!(r, (exp_r as u64) & mask, "SRem/{a} % {b} @ {}", ty.bit_width());
+    }
+
+    fn copy_module(width: MemWidth, overlapping: bool) -> ModuleV2 {
+        let mut helpers = ArithHelpers::new(0);
+        assert_eq!(helpers.copy(width, overlapping), 0);
+        assert_eq!(helpers.copy(width, overlapping), 0);
+        assert_eq!(helpers.copy(width, !overlapping), 1);
+        let (functions, _, param_types, ret_types) = helpers.finish();
+        assert_eq!(param_types, vec![vec![IntTy::U32; 3]; 2]);
+        assert_eq!(ret_types, vec![IntTy::U32; 2]);
+        let module = ModuleV2 {
+            version: MINI_IR_V2_VERSION,
+            feature_flags: MINI_IR_V2_FEATURE_TRAP,
+            mem_size: 64,
+            entry_func: 0,
+            functions,
+        };
+        assert!(validate_v2_module(&module));
+        module
+    }
+
+    #[test]
+    fn copy_moves_chunks_and_repeats_through_an_overlap() {
+        let init: Vec<u8> = (0..64).map(|i| i as u8 ^ 0xA5).collect();
+        for width in [MemWidth::Byte, MemWidth::Half, MemWidth::Word] {
+            let module = copy_module(width, false);
+            let bytes = width.bytes() as usize;
+            for count in [0usize, 1, 5] {
+                let run = |dst: usize, src: usize| {
+                    let args = [dst as u64, src as u64, count as u64];
+                    let outcome = eval_v2_module(&module, 0, &args, &init, FUEL).expect("copy");
+                    assert_eq!(outcome.value, 0);
+                    outcome.mem
+                };
+                let mut moved = init.clone();
+                moved.copy_within(8..8 + count * bytes, 32);
+                assert_eq!(run(32, 8), moved, "{width:?} x {count}");
+
+                let mut filled = init.clone();
+                for i in 0..count * bytes {
+                    filled[8 + bytes + i] = filled[8 + i];
+                }
+                assert_eq!(run(8 + bytes, 8), filled, "{width:?} x {count} overlapping");
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_copy_matches_copy_within_in_both_directions() {
+        let init: Vec<u8> = (0..64).map(|i| (i as u8).wrapping_mul(37)).collect();
+        for width in [MemWidth::Byte, MemWidth::Half, MemWidth::Word] {
+            let module = copy_module(width, true);
+            let bytes = width.bytes() as usize;
+            for count in [0usize, 1, 2, 6] {
+                for (dst, src) in [(8, 8), (8, 8 + bytes), (8 + bytes, 8), (8, 36), (36, 8)] {
+                    let args = [dst as u64, src as u64, count as u64];
+                    let outcome = eval_v2_module(&module, 0, &args, &init, FUEL).expect("copy");
+                    let mut expected = init.clone();
+                    expected.copy_within(src..src + count * bytes, dst);
+                    assert_eq!(outcome.mem, expected, "{width:?} x {count}: {src} -> {dst}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn division_by_zero_traps_at_every_width() {
+        for ty in [IntTy::U8, IntTy::U16, IntTy::U32, IntTy::U64] {
+            for kind in [ArithKind::UDiv, ArithKind::URem] {
+                let (module, idx) = helper_module(kind, ty);
+                for lhs in [0, 1, ty.mask()] {
+                    assert_eq!(
+                        eval_v2_module(&module, idx, &[lhs, 0], &[], FUEL).map(|o| o.value),
+                        Err(EvalErrorV2::Trapped),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The loops end at the highest set bit of the smaller factor, and at the quotient's.
+    #[test]
+    fn small_operands_take_few_steps() {
+        let (mul, idx) = helper_module(ArithKind::Mul, IntTy::U32);
+        let run = |m: &ModuleV2, args: [u64; 2], fuel| {
+            eval_v2_module(m, idx, &args, &[], fuel).map(|o| o.value)
+        };
+        assert_eq!(run(&mul, [0xDEAD_BEEF, 3], 8), Ok(0x9C09_3CCD));
+        assert_eq!(run(&mul, [3, 0xDEAD_BEEF], 8), Ok(0x9C09_3CCD));
+        let (div, idx) = helper_module(ArithKind::UDiv, IntTy::U64);
+        let run = |m: &ModuleV2, args: [u64; 2], fuel| {
+            eval_v2_module(m, idx, &args, &[], fuel).map(|o| o.value)
+        };
+        assert_eq!(run(&div, [100, 7], 24), Ok(14));
+        assert_eq!(run(&div, [u64::MAX, u64::MAX], 8), Ok(1));
     }
 
     #[test]

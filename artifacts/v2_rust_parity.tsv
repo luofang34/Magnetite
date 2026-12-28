@@ -1,18 +1,32 @@
 probe	overflow_checks	magnetite
-abs_diff_pow2	off	unsupported: unsupported MIR rvalue `copy _8 as core::option::Option<core::num::NonZero<u32>> (Transmute)`
-abs_diff_pow2	on	unsupported: unsupported MIR rvalue `copy _8 as core::option::Option<core::num::NonZero<u32>> (Transmute)`
+abs_diff_pow2	off	ok
+abs_diff_pow2	on	ok
 abs_neg	off	ok
 abs_neg	on	ok
-aggregate_loop_state	off	unsupported: an aggregate result of 104 bits does not fit the one value a MiniIR v2 function returns
-aggregate_loop_state	on	unsupported: an aggregate result of 104 bits does not fit the one value a MiniIR v2 function returns
-array_bounds_check	off	unsupported: local _2: unsupported MIR type for MiniIR v2: [u32; 4]
-array_bounds_check	on	unsupported: local _2: unsupported MIR type for MiniIR v2: [u32; 4]
-array_local	off	unsupported: local _2: unsupported MIR type for MiniIR v2: [u32; 4]
-array_local	on	unsupported: local _2: unsupported MIR type for MiniIR v2: [u32; 4]
-array_loop	off	unsupported: local _2: unsupported MIR type for MiniIR v2: [u32; 8]
-array_loop	on	unsupported: local _2: unsupported MIR type for MiniIR v2: [u32; 8]
-assert_macro	off	unsupported: local _4: unsupported MIR type for MiniIR v2: &u32
-assert_macro	on	unsupported: local _4: unsupported MIR type for MiniIR v2: &u32
+aggregate_loop_state	off	ok
+aggregate_loop_state	on	ok
+arg_in_memory	off	ok
+arg_in_memory	on	ok
+array_2d	off	ok
+array_2d	on	ok
+array_bounds_check	off	ok
+array_bounds_check	on	ok
+array_by_value	off	ok
+array_by_value	on	ok
+array_copy	off	ok
+array_copy	on	ok
+array_into_iter	off	unsupported: signature local _1: unsupported MIR type for MiniIR v2: &mut core::array::iter::iter_inner::Poly
+array_into_iter	on	unsupported: signature local _1: unsupported MIR type for MiniIR v2: &mut core::array::iter::iter_inner::Poly
+array_iter_loop	off	ok
+array_iter_loop	on	ok
+array_local	off	ok
+array_local	on	ok
+array_loop	off	ok
+array_loop	on	ok
+array_of_structs	off	ok
+array_of_structs	on	ok
+assert_macro	off	ok
+assert_macro	on	ok
 bit_counts	off	ok
 bit_counts	on	ok
 bit_counts_wide	off	ok
@@ -21,6 +35,8 @@ bool_char_fields	off	ok
 bool_char_fields	on	ok
 bool_logic	off	ok
 bool_logic	on	ok
+byte_array_transmutes	off	ok
+byte_array_transmutes	on	ok
 char_ops	off	ok
 char_ops	on	ok
 checked_add_opt	off	ok
@@ -33,6 +49,10 @@ clamp_signum	off	ok
 clamp_signum	on	ok
 closure	off	ok
 closure	on	ok
+closure_array_arg	off	ok
+closure_array_arg	on	ok
+closure_fn_pointer	off	ok
+closure_fn_pointer	on	ok
 cmp_ordering	off	ok
 cmp_ordering	on	ok
 const_aggregates	off	ok
@@ -41,22 +61,54 @@ div_rem_64	off	ok
 div_rem_64	on	ok
 diverging_local_fn	off	ok
 diverging_local_fn	on	ok
-dyn_trait	off	unsupported: local _3: unsupported MIR type for MiniIR v2: &dyn F
-dyn_trait	on	unsupported: local _3: unsupported MIR type for MiniIR v2: &dyn F
+dyn_closures	off	ok
+dyn_closures	on	ok
+dyn_in_static	off	ok
+dyn_in_static	on	ok
+dyn_mut_state	off	ok
+dyn_mut_state	on	ok
+dyn_shapes	off	ok
+dyn_shapes	on	ok
+dyn_supertrait	off	ok
+dyn_supertrait	on	ok
+dyn_trait	off	ok
+dyn_trait	on	ok
+dyn_unused_method	off	ok
+dyn_unused_method	on	ok
+dyn_upcast	off	unsupported: unsupported MIR rvalue `copy _5 as &dyn Named (PointerCoercion(Unsize, Implicit))`
+dyn_upcast	on	unsupported: unsupported MIR rvalue `copy _5 as &dyn Named (PointerCoercion(Unsize, Implicit))`
+dyn_wide_results	off	ok
+dyn_wide_results	on	ok
 early_return_match	off	ok
 early_return_match	on	ok
+enum_bool_overlap	off	ok
+enum_bool_overlap	on	ok
 enum_c_like	off	ok
 enum_c_like	on	ok
+enum_in_memory	off	ok
+enum_in_memory	on	ok
 enum_negative_discr	off	ok
 enum_negative_discr	on	ok
-enum_payload	off	unsupported: an aggregate result of 72 bits does not fit the one value a MiniIR v2 function returns
-enum_payload	on	unsupported: an aggregate result of 72 bits does not fit the one value a MiniIR v2 function returns
+enum_payload	off	ok
+enum_payload	on	ok
 explicit_panic	off	ok
 explicit_panic	on	ok
-f32_arith	off	unsupported: local _3: unsupported MIR type for MiniIR v2: f32
-f32_arith	on	unsupported: local _3: unsupported MIR type for MiniIR v2: f32
-fn_pointer	off	unsupported: local _2: unsupported MIR type for MiniIR v2: fn(u32) -> u32
-fn_pointer	on	unsupported: local _2: unsupported MIR type for MiniIR v2: fn(u32) -> u32
+f32_arith	off	unsupported: unsupported MIR rvalue `move _4 as f32 (IntToFloat)` for a `f32`
+f32_arith	on	unsupported: unsupported MIR rvalue `move _4 as f32 (IntToFloat)` for a `f32`
+fmt_write	off	unsupported: the address of `core::fmt::num::imp::<impl core::fmt::Display for u32>::fmt`, whose MIR is not a
+fmt_write	on	unsupported: the address of `core::fmt::num::imp::<impl core::fmt::Display for u32>::fmt`, whose MIR is not a
+fn_pointer	off	ok
+fn_pointer	on	ok
+fn_pointer_public	off	ok
+fn_pointer_public	on	ok
+fn_pointer_struct	off	ok
+fn_pointer_struct	on	ok
+fn_pointer_table	off	ok
+fn_pointer_table	on	ok
+fn_pointer_vm	off	ok
+fn_pointer_vm	on	ok
+fn_pointer_wide_args	off	ok
+fn_pointer_wide_args	on	ok
 for_range	off	ok
 for_range	on	ok
 generic_closure_arg	off	ok
@@ -67,44 +119,66 @@ generic_multi_instance	off	ok
 generic_multi_instance	on	ok
 i64_arith	off	ok
 i64_arith	on	ok
-iter_sum	off	unsupported: local _2: unsupported MIR type for MiniIR v2: [u32; 4]
-iter_sum	on	unsupported: local _2: unsupported MIR type for MiniIR v2: [u32; 4]
+iter_sum	off	ok
+iter_sum	on	ok
+large_array_copy	off	ok
+large_array_copy	on	ok
 loop_break_value	off	ok
 loop_break_value	on	ok
-many_args	off	unsupported: RV32I codegen failed for `many_args_off`: exceeds ILP32 a0..a7 register arguments
-many_args	on	unsupported: RV32I codegen failed for `many_args_on`: exceeds ILP32 a0..a7 register arguments
+many_args	off	ok
+many_args	on	ok
 match_int	off	ok
 match_int	on	ok
-mem_swap	off	unsupported: unsupported MIR rvalue `&raw mut _2`: the address of a local needs a stack in linear memory
-mem_swap	on	unsupported: unsupported MIR rvalue `&raw mut _2`: the address of a local needs a stack in linear memory
+mem_swap	off	ok
+mem_swap	on	ok
 min_max	off	ok
 min_max	on	ok
 min_max_wide	off	ok
 min_max_wide	on	ok
-mut_ref_local	off	unsupported: signature local _1: unsupported MIR type for MiniIR v2: &mut u32
-mut_ref_local	on	unsupported: signature local _1: unsupported MIR type for MiniIR v2: &mut u32
+mut_ref_local	off	ok
+mut_ref_local	on	ok
 narrow_casts	off	ok
 narrow_casts	on	ok
+nested_option_bool	off	ok
+nested_option_bool	on	ok
 nested_struct	off	ok
 nested_struct	on	ok
+niche_enums_in_memory	off	ok
+niche_enums_in_memory	on	ok
+niche_multi_variant	off	ok
+niche_multi_variant	on	ok
+niche_through_calls	off	ok
+niche_through_calls	on	ok
+option_char_array	off	ok
+option_char_array	on	ok
 option_combinators	off	ok
 option_combinators	on	ok
 option_nested	off	ok
 option_nested	on	ok
+option_nonzero_array	off	ok
+option_nonzero_array	on	ok
+option_ref_static	off	ok
+option_ref_static	on	ok
+option_take	off	ok
+option_take	on	ok
 option_u32	off	ok
 option_u32	on	ok
 option_unwrap	off	ok
 option_unwrap	on	ok
 overflowing_add	off	ok
 overflowing_add	on	ok
-pow	off	unsupported: unsupported MIR rvalue `copy _1 as core::option::Option<core::num::NonZero<u32>> (Transmute)`
-pow	on	unsupported: unsupported MIR rvalue `copy _1 as core::option::Option<core::num::NonZero<u32>> (Transmute)`
+pow	off	ok
+pow	on	ok
 recursion	off	ok
 recursion	on	ok
-ref_param	off	unsupported: signature local _1: unsupported MIR type for MiniIR v2: &u32
-ref_param	on	unsupported: signature local _1: unsupported MIR type for MiniIR v2: &u32
+ref_param	off	ok
+ref_param	on	ok
+ref_to_ref	off	ok
+ref_to_ref	on	ok
 result_question_mark	off	ok
 result_question_mark	on	ok
+result_wide_payload	off	ok
+result_wide_payload	on	ok
 reverse_and_swap_wide	off	ok
 reverse_and_swap_wide	on	ok
 rotate	off	ok
@@ -117,35 +191,69 @@ saturating_signed	off	ok
 saturating_signed	on	ok
 signed_div	off	ok
 signed_div	on	ok
-slice_param	off	unsupported: local _2: unsupported MIR type for MiniIR v2: [u32; 3]
-slice_param	on	unsupported: local _2: unsupported MIR type for MiniIR v2: [u32; 3]
-static_table	off	unsupported: local _2: unsupported MIR type for MiniIR v2: &[u32; 4]
-static_table	on	unsupported: local _2: unsupported MIR type for MiniIR v2: &[u32; 4]
-str_len	off	unsupported: local _2: unsupported MIR type for MiniIR v2: &str
-str_len	on	unsupported: local _2: unsupported MIR type for MiniIR v2: &str
+size_of_val	off	ok
+size_of_val	on	ok
+slice_mut_param	off	ok
+slice_mut_param	on	ok
+slice_param	off	ok
+slice_param	on	ok
+slice_pattern	off	ok
+slice_pattern	on	ok
+slice_split	off	ok
+slice_split	on	ok
+slice_swap	off	ok
+slice_swap	on	ok
+stack_args	off	ok
+stack_args	on	ok
+stack_recursion	off	ok
+stack_recursion	on	ok
+static_large_table	off	ok
+static_large_table	on	ok
+static_mut_counter	off	unsupported: static `SCRATCH` can change, which needs memory kept between calls
+static_mut_counter	on	unsupported: static `SCRATCH` can change, which needs memory kept between calls
+static_strings	off	ok
+static_strings	on	ok
+static_struct_refs	off	ok
+static_struct_refs	on	ok
+static_table	off	ok
+static_table	on	ok
+str_len	off	ok
+str_len	on	ok
 struct_by_value	off	ok
 struct_by_value	on	ok
 struct_local	off	ok
 struct_local	on	ok
-struct_method	off	unsupported: local _4: unsupported MIR type for MiniIR v2: &mut C
-struct_method	on	unsupported: local _4: unsupported MIR type for MiniIR v2: &mut C
+struct_method	off	ok
+struct_method	on	ok
 struct_u64_fields	off	ok
 struct_u64_fields	on	ok
+struct_with_array	off	ok
+struct_with_array	on	ok
+sub_slice	off	ok
+sub_slice	on	ok
 swap_bytes	off	ok
 swap_bytes	on	ok
+swap_fields	off	ok
+swap_fields	on	ok
 trait_default_method	off	ok
 trait_default_method	on	ok
 tuple_local	off	ok
 tuple_local	on	ok
 tuple_mixed_return	off	ok
 tuple_mixed_return	on	ok
+tuple_of_arrays	off	ok
+tuple_of_arrays	on	ok
 tuple_return	off	ok
 tuple_return	on	ok
-u128_arith	off	unsupported: local _3: u128 is not supported in MiniIR v2
-u128_arith	on	unsupported: local _3: u128 is not supported in MiniIR v2
+u128_arith	off	unsupported: unsupported MIR rvalue `copy _1 as u128 (IntToInt)` for a `u128`
+u128_arith	on	unsupported: unsupported MIR rvalue `copy _1 as u128 (IntToInt)` for a `u128`
 unreachable_arm	off	ok
 unreachable_arm	on	ok
 while_loop	off	ok
 while_loop	on	ok
+wide_return_chain	off	ok
+wide_return_chain	on	ok
+wide_scalars_in_memory	off	ok
+wide_scalars_in_memory	on	ok
 wrapping_arith	off	ok
 wrapping_arith	on	ok

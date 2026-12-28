@@ -2336,6 +2336,206 @@ fn eval_fn(m: &magnetite_ir_v2::ModuleV2, name: &str, args: &[u64]) -> (u64, Vec
 }
 
 #[test]
+fn rustc_bridge_store_only_and_private_static_entry() {
+    let set_val_src = r#"#![no_std]
+pub fn set_val(out: &mut u32, val: u32) {
+    *out = val;
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(set_val_src, "2", &[], &[]).unwrap();
+    assert!(m.mem_size >= 4, "store-only function must keep linear memory");
+    let (_, mem) = eval_fn(&m, "set_val", &[16, 0x1234_5678]);
+    assert_eq!(u32::from_le_bytes(mem[16..20].try_into().unwrap()), 0x1234_5678);
+
+    let ret_mem_src = r#"#![no_std]
+pub fn make_triple(a: u32, b: u32, c: u32) -> (u32, u32, u32) {
+    (a, b, c)
+}
+pub fn make_arr(x: u32) -> [u32; 4] {
+    [x, x, x, x]
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(ret_mem_src, "2", &[], &[]).unwrap();
+    assert!(m.mem_size >= 16, "aggregate-returning functions must keep linear memory");
+    let (_, mem_t) = eval_fn(&m, "make_triple", &[32, 11, 22, 33]);
+    assert_eq!(u32::from_le_bytes(mem_t[32..36].try_into().unwrap()), 11);
+    assert_eq!(u32::from_le_bytes(mem_t[40..44].try_into().unwrap()), 22);
+    assert_eq!(u32::from_le_bytes(mem_t[48..52].try_into().unwrap()), 33);
+    let (_, mem_a) = eval_fn(&m, "make_arr", &[64, 77]);
+    assert_eq!(u32::from_le_bytes(mem_a[76..80].try_into().unwrap()), 77);
+
+    let static_ref_src = r#"#![no_std]
+static S: u32 = 0x1234_5678;
+pub fn get_static() -> &'static u32 {
+    &S
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(static_ref_src, "2", &[], &[]).unwrap();
+    assert!(m.mem_size > 0);
+    let (ptr, mem_s) = eval_fn(&m, "get_static", &[]);
+    let p = ptr as usize;
+    assert_eq!(u32::from_le_bytes(mem_s[p..p + 4].try_into().unwrap()), 0x1234_5678);
+
+    let private_static_src = r#"#![no_std]
+static TABLE: [u32; 2] = [10, 20];
+fn entry(i: usize) -> u32 {
+    TABLE[0].wrapping_add(TABLE[i])
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(private_static_src, "2", &[], &[]).unwrap();
+    assert_eq!(eval_fn(&m, "entry", &[0]).0, 20);
+    assert_eq!(eval_fn(&m, "entry", &[1]).0, 30);
+}
+
+#[test]
+fn rustc_bridge_memory_ret_aliasing_and_transmute_and_locals() {
+    let alias_src = r#"#![no_std]
+#[inline(never)]
+fn swap_halves(a: &[[u32; 2]; 2]) -> [[u32; 2]; 2] {
+    [a[1], a[0]]
+}
+
+#[inline(never)]
+fn swap_by_val(a: [[u32; 2]; 2]) -> [[u32; 2]; 2] {
+    [a[1], a[0]]
+}
+
+pub fn alias_ref() -> u32 {
+    let mut x = [[1u32, 2], [3, 4]];
+    x = swap_halves(&x);
+    x[0][0] * 1000 + x[0][1] * 100 + x[1][0] * 10 + x[1][1]
+}
+
+pub fn alias_raw() -> u32 {
+    let mut x = [[1u32, 2], [3, 4]];
+    let p: *mut [[u32; 2]; 2] = &mut x;
+    unsafe { *p = swap_halves(&*p); }
+    x[0][0] * 1000 + x[0][1] * 100 + x[1][0] * 10 + x[1][1]
+}
+
+pub fn alias_val() -> u32 {
+    let mut x = [[1u32, 2], [3, 4]];
+    x = swap_by_val(x);
+    x[0][0] * 1000 + x[0][1] * 100 + x[1][0] * 10 + x[1][1]
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(alias_src, "2", &[], &[]).unwrap();
+    assert_eq!(eval_fn(&m, "alias_ref", &[]).0, 3412);
+    assert_eq!(eval_fn(&m, "alias_raw", &[]).0, 3412);
+    assert_eq!(eval_fn(&m, "alias_val", &[]).0, 3412);
+
+    let transmute_src = r#"#![no_std]
+use core::num::NonZeroU8;
+
+pub fn niche_transmute_none() -> u8 {
+    let x: Option<bool> = None;
+    let y: Option<NonZeroU8> = unsafe { core::mem::transmute(x) };
+    match y {
+        Some(v) => v.get(),
+        None => 0,
+    }
+}
+
+pub fn niche_transmute_reversed(flag: u32) -> u32 {
+    enum A { None, Some(core::num::NonZeroU32) }
+    enum B { Some(core::num::NonZeroU32), None }
+    let a = if flag == 0 { A::None } else { A::Some(core::num::NonZeroU32::new(7).unwrap()) };
+    let b: B = unsafe { core::mem::transmute(a) };
+    match b {
+        B::Some(v) => v.get(),
+        B::None => 99,
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Src { a: u32, b: u32, c: u64 }
+
+#[derive(Copy, Clone)]
+struct Dst { a: u32, b: u32, c: u64 }
+
+#[inline(never)]
+fn scratch_inner(s: Src) -> u64 {
+    let _small: u16 = unsafe { core::mem::transmute((1u8, 2u8)) };
+    let d: Dst = unsafe { core::mem::transmute(s) };
+    d.c
+}
+
+pub fn scratch_overflow_caller(x: u64) -> u64 {
+    let guard = [x, x];
+    let _ = scratch_inner(Src { a: 0x1111_1111, b: 0x2222_2222, c: 0xDEAD_BEEF_CAFE_BABE });
+    guard[0]
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(transmute_src, "0", &[], &[]).unwrap();
+    assert_eq!(eval_fn(&m, "niche_transmute_none", &[]).0, 2);
+    assert_eq!(eval_fn(&m, "niche_transmute_reversed", &[0]).0, 99);
+    assert_eq!(eval_fn(&m, "niche_transmute_reversed", &[1]).0, 7);
+    assert_eq!(
+        eval_fn(&m, "scratch_overflow_caller", &[0x1234_5678_9ABC_DEF0]).0,
+        0x1234_5678_9ABC_DEF0
+    );
+}
+
+#[test]
+fn rustc_bridge_unsize_array_and_reject_unsound_cases() {
+    let unsize_src = r#"#![no_std]
+trait Foo {
+    fn val(&self) -> u32;
+}
+struct Other(u32);
+impl Foo for Other {
+    fn val(&self) -> u32 { self.0 ^ 0xDEAD }
+}
+impl Foo for [u32; 1] {
+    fn val(&self) -> u32 { self[0].wrapping_add(1) }
+}
+#[inline(never)]
+fn call(f: &dyn Foo) -> u32 {
+    f.val()
+}
+pub fn unsize_array_to_dyn(flag: u32) -> u32 {
+    let o = Other(10);
+    let a = [10u32; 1];
+    let r: &dyn Foo = if flag == 0 { &o } else { &a };
+    call(r)
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(unsize_src, "2", &[], &[]).unwrap();
+    assert_eq!(eval_fn(&m, "unsize_array_to_dyn", &[0]).0, 10 ^ 0xDEAD);
+    assert_eq!(eval_fn(&m, "unsize_array_to_dyn", &[1]).0, 11);
+
+    let align_src = r#"#![no_std]
+trait T { fn f(&self) -> u32; }
+impl T for u32 { fn f(&self) -> u32 { *self } }
+pub fn bad_align() -> usize {
+    let x = 1u32;
+    let d: &dyn T = &x;
+    core::mem::align_of_val(d)
+}
+"#;
+    assert!(
+        compile_inline_rust_with_env(align_src, "2", &[], &[]).is_err(),
+        "align_of_val on &dyn Trait must be rejected"
+    );
+
+    let packed_src = r#"#![no_std]
+#[repr(packed)]
+pub struct Packed {
+    pub tag: u8,
+    pub val: u32,
+}
+pub fn read_packed(p: &Packed) -> u32 {
+    p.val
+}
+"#;
+    assert!(
+        compile_inline_rust_with_env(packed_src, "2", &[], &[]).is_err(),
+        "#[repr(packed)] structs must be rejected"
+    );
+}
+
+#[test]
 fn rustc_bridge_does_not_hijack_external_crate_methods() {
     let uid = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -2347,6 +2547,13 @@ fn rustc_bridge_does_not_hijack_external_crate_methods() {
         &dep_src,
         r#"#![no_std]
 pub struct Foo(pub u32);
+pub struct Wrap<T>(pub T);
+impl Wrap<u32> {
+    #[inline]
+    pub fn read(&self) -> u32 {
+        self.0.wrapping_add(5)
+    }
+}
 impl Foo {
     #[inline]
     pub fn wrapping_add(a: u32, b: u32) -> u32 {
@@ -2376,7 +2583,11 @@ impl Foo {
     );
 
     let caller_src = r#"#![no_std]
-use dep::Foo;
+use dep::{Foo, Wrap};
+pub fn call_ext_read(x: u32) -> u32 {
+    let w = Wrap(x);
+    w.read()
+}
 pub fn call_ext_wrap(a: u32, b: u32) -> u32 {
     Foo::wrapping_add(a, b)
 }
@@ -2385,5 +2596,6 @@ pub fn call_ext_wrap(a: u32, b: u32) -> u32 {
     let (m, _) =
         compile_inline_rust_with_env(caller_src, "0", &[], &["--extern", &dep_arg]).unwrap();
     let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(eval_fn(&m, "call_ext_read", &[41]).0, 46);
     assert_eq!(eval_fn(&m, "call_ext_wrap", &[1, 2]).0, 13);
 }

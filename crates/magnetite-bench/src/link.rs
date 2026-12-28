@@ -52,14 +52,52 @@ impl Image {
         work_dir: &Path,
         func_count: usize,
     ) -> Result<Image, String> {
+        Self::link_elf(target, obj_path, work_dir, func_count, &[])
+    }
+
+    /// Statically link what `func_symbol(0)` reaches in a `staticlib` rustc built from a
+    /// `#![no_std]` crate. `text_bytes` leaves out the prebuilt `core`: a crate the Magnetite
+    /// backend accepts reaches it only to format a panic message, which a `MiniIR v2` trap
+    /// has no counterpart of.
+    pub fn link_staticlib(
+        target: Target,
+        lib_path: &Path,
+        work_dir: &Path,
+    ) -> Result<Image, String> {
+        let map_path = work_dir.join("image.map");
+        let map_arg = format!("-Map={}", map_path.display());
+        let mut image =
+            Self::link_elf(target, lib_path, work_dir, 1, &["--gc-sections", &map_arg])?;
+        let map = std::fs::read_to_string(&map_path).map_err(|e| e.to_string())?;
+        // An input section's line: address, load address, size, alignment, `file:(section)`.
+        image.text_bytes = map
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                let from = *fields.get(4)?;
+                let is_code = from.contains(":(.text") && !from.contains("(core-");
+                is_code.then(|| u64::from_str_radix(fields[2], 16).ok())?
+            })
+            .sum();
+        Ok(image)
+    }
+
+    fn link_elf(
+        target: Target,
+        input: &Path,
+        work_dir: &Path,
+        func_count: usize,
+        extra_args: &[&str],
+    ) -> Result<Image, String> {
         let exe = work_dir.join("image.elf");
         let out = Command::new(llvm_tool("rust-lld"))
             .args(["-flavor", "gnu", "-static", "--no-rosegment", "-e"])
             .arg(func_symbol(0))
             .arg(format!("--image-base=0x{CODE_BASE:x}"))
+            .args(extra_args)
             .arg("-o")
             .arg(&exe)
-            .arg(obj_path)
+            .arg(input)
             .output()
             .map_err(|e| format!("rust-lld: {e}"))?;
         if !out.status.success() {

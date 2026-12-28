@@ -85,7 +85,7 @@ pub struct ParityRow {
     pub unsupported: Option<String>,
 }
 
-fn probes_dir() -> PathBuf {
+pub(crate) fn probes_dir() -> PathBuf {
     repo_root().join("crates/magnetite-bench/probes")
 }
 
@@ -108,7 +108,7 @@ fn on_off(flag: bool) -> &'static str {
     }
 }
 
-fn rustc() -> Command {
+pub(crate) fn rustc() -> Command {
     let mut cmd = Command::new("rustc");
     cmd.env_remove("RUSTFLAGS")
         .env_remove("RUSTC")
@@ -288,11 +288,20 @@ pub fn check_probe(name: &str, checks: bool, work: &Path) -> Result<ParityRow, S
 
 /// Every probe under both overflow-check settings.
 pub fn measure_parity(work: &Path) -> Result<Vec<ParityRow>, String> {
+    measure_probes(work, "")
+}
+
+/// The probes whose name contains `filter`, under both overflow-check settings.
+pub fn measure_probes(work: &Path, filter: &str) -> Result<Vec<ParityRow>, String> {
     std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
     let jobs: Vec<(String, bool)> = probe_names()
         .into_iter()
+        .filter(|n| n.contains(filter))
         .flat_map(|n| [(n.clone(), false), (n, true)])
         .collect();
+    if jobs.is_empty() {
+        return Err(format!("no probe is named like `{filter}`"));
+    }
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .min(jobs.len());
