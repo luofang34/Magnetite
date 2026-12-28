@@ -357,6 +357,9 @@ fn lower_shape<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<Shape, String> {
             &mut args.as_closure().upvar_tys().iter(),
         )?)),
         TyKind::Adt(def, args) if def.is_struct() => {
+            if def.repr().packed() {
+                return Err(format!("packed type `{ty}` is not supported"));
+            }
             let mut tys = def
                 .non_enum_variant()
                 .fields
@@ -382,6 +385,9 @@ fn lower_shape<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<Shape, String> {
         // A union with one field that has bytes is that field, as long as the field's
         // scalars are all of its bytes: a copy of a union is a copy of whatever they hold.
         TyKind::Adt(def, args) if def.is_union() => {
+            if def.repr().packed() {
+                return Err(format!("packed type `{ty}` is not supported"));
+            }
             let mut fields = Vec::new();
             let mut sized = 0;
             for field in &def.non_enum_variant().fields {
@@ -801,11 +807,21 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     // the stack pointer is lowered under another name, and a wrapper passing the top of the
     // stack takes its place.
     let visible = tcx.effective_visibilities(());
+    let visible_flags: Vec<bool> = (0..own_fns)
+        .map(|idx| {
+            fns[idx]
+                .2
+                .def_id()
+                .as_local()
+                .is_some_and(|id| visible.is_reachable(id))
+        })
+        .collect();
+    let has_visible = visible_flags.iter().any(|&v| v);
+    let is_entry = |idx: usize| if has_visible { visible_flags[idx] } else { idx == 0 };
     let mut plan_of: Vec<usize> = (0..fns.len()).collect();
     let mut wrapped: Vec<Option<u32>> = vec![None; fns.len()];
     for idx in 0..own_fns {
-        let exported = fns[idx].2.def_id().as_local().is_some_and(|id| visible.is_reachable(id));
-        if takes_sp[idx] && exported {
+        if takes_sp[idx] && is_entry(idx) {
             let (name, shown, instance) = fns[idx].clone();
             let inner = fns.len() as u32;
             fns.push((format!("{name}.stack"), shown, instance));
@@ -869,12 +885,8 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     }
     let (mut helper_functions, helper_names, helper_params, helper_rets) = helpers.finish();
     let data = module_ctx.data.into_inner();
-    let visible_fn = |idx: usize| {
-        let local = fns[idx].2.def_id().as_local();
-        local.is_some_and(|id| visible.is_reachable(id))
-    };
     let public: HashSet<String> = (0..own_fns)
-        .filter(|idx| visible_fn(*idx))
+        .filter(|idx| is_entry(*idx))
         .map(|idx| fns[idx].0.clone())
         .collect();
 
@@ -911,11 +923,12 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     for idx in 0..own_fns {
         let (inner, stack) = match wrapped[idx] {
             Some(inner) => (inner as usize, Some(stack_top)),
-            None if reaches_data[idx] && visible_fn(idx) => {
+            None if reaches_data[idx] && is_entry(idx) => {
                 // Calls inside the module go to the body, not through the wrapper.
                 let body_idx = fns.len() + helper_functions.len() + 1 + moved.len();
                 let inside = lowered.iter_mut().flatten().map(|f| &mut f.func);
-                for f in inside.chain(&mut helper_functions) {
+                let in_moved = moved.iter_mut().map(|(_, f)| &mut f.func);
+                for f in inside.chain(in_moved).chain(&mut helper_functions) {
                     for instr in f.blocks.iter_mut().flat_map(|b| &mut b.instrs) {
                         if let InstrV2::Call { callee, .. } = instr {
                             if *callee as usize == idx {
@@ -956,6 +969,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     let mut func_names = Vec::with_capacity(fns.len());
     let mut func_param_types = Vec::with_capacity(fns.len());
     let mut func_ret_types = Vec::with_capacity(fns.len());
+    let mut can_read_data: Vec<bool> = Vec::with_capacity(fns.len());
     let mut uses_linear_mem = !data.is_empty();
     let named = fns.iter().map(|(name, _, _)| name.clone());
     let mut stack: Vec<frame::StackInfo> = Vec::with_capacity(fns.len());
@@ -967,7 +981,13 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         func_param_types.push(lowered_fn.param_tys);
         func_ret_types.push(lowered_fn.ret_ty);
     };
-    for (lowered_fn, name) in lowered.into_iter().zip(named) {
+    for (idx, (lowered_fn, name)) in lowered.into_iter().zip(named).enumerate() {
+        let origin = wrapped
+            .get(idx)
+            .copied()
+            .flatten()
+            .map_or(idx, |inner| inner as usize);
+        can_read_data.push(reaches_data[origin]);
         push(name, lowered_fn.expect("every function lowered"));
     }
     // Of the generated functions, those that call through a pointer take the stack
@@ -983,6 +1003,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
             ..Default::default()
         });
     }
+    can_read_data.extend(std::iter::repeat_n(false, helper_functions.len()));
     functions.extend(helper_functions);
     func_names.extend(helper_names);
     func_param_types.extend(helper_params);
@@ -994,6 +1015,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         func_ret_types.push(init.ret_ty);
         functions.push(init);
         stack.push(frame::StackInfo::default());
+        can_read_data.push(false);
     }
     for (name, body) in moved {
         functions.push(body.func);
@@ -1001,6 +1023,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         func_names.push(name);
         func_param_types.push(body.param_tys);
         func_ret_types.push(body.ret_ty);
+        can_read_data.push(true);
     }
 
     // A function seen from outside the module stays, whatever becomes of the calls of it.
@@ -1015,6 +1038,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         let named = |name: &String| crate::arith_helpers::named(name.as_bytes());
         names.iter().map(named).collect()
     };
+    let no_data = StaticData::new(0);
     // The arithmetic helpers stay calls until the constants that reach them are known: a
     // call one settles is then no call (`helper`), and the others take the body in after.
     for helpers_too in [false, true] {
@@ -1031,6 +1055,8 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
             &mut func_param_types,
             &mut func_ret_types,
         );
+        let mut gone = dropped.iter();
+        can_read_data.retain(|_| !*gone.next().unwrap());
         if !helpers_too {
             // What counts a loop's rounds may be in the frame until the frame pass has it
             // in a value, and an array stays in the frame until the loop over it is
@@ -1038,16 +1064,19 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
             for _ in 0..UNROLL_ROUNDS {
                 let mut written = false;
                 let helpers = helpers_of(&func_names);
-                for (f, info) in functions.iter_mut().zip(&mut stack) {
+                for ((f, info), &reads_data) in
+                    functions.iter_mut().zip(&mut stack).zip(&can_read_data)
+                {
+                    let fn_data = if reads_data { &data } else { &no_data };
                     // A loop is written out where one way leads into it: the branches
                     // before it that can only go one way go first.
                     let sps: Vec<u32> = info.root.iter().chain(&info.taken).copied().collect();
-                    prune::drop_unread(f);
+                    prune::drop_unread_with_stack(f, info);
                     for _ in 0..KNOWN_ROUNDS {
-                        if !known::settle(f, &helpers, &sps, &data) {
+                        if !known::settle(f, &helpers, &sps, fn_data) {
                             break;
                         }
-                        prune::drop_unread(f);
+                        prune::drop_unread_with_stack(f, info);
                         inline::join_blocks(f, info);
                     }
                     written |= unroll::write_out_loops(f, info);
@@ -1059,11 +1088,12 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
             }
         }
         let helpers = helpers_of(&func_names);
-        for f in &mut functions {
+        for (f, &reads_data) in functions.iter_mut().zip(&can_read_data) {
+            let fn_data = if reads_data { &data } else { &no_data };
             prune::drop_unread(f);
             // A branch that went leaves less to know against in the blocks after it.
             for _ in 0..KNOWN_ROUNDS {
-                if !known::settle(f, &helpers, &[], &data) {
+                if !known::settle(f, &helpers, &[], fn_data) {
                     break;
                 }
                 prune::drop_unread(f);
@@ -1087,9 +1117,20 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     let traps = |f: &FunctionV2| f.blocks.iter().any(|b| matches!(b.term, TermV2::Trap));
     let uses_trap = functions.iter().any(traps);
 
-    // Memory the caller gave may be read by the caller.
-    if caller_mem.is_none() {
-        prune::drop_stores_never_loaded(&mut functions);
+    let any_entry_returns_ptr = (0..own_fns).filter(|&idx| is_entry(idx)).any(|idx| {
+        let instance = fns[idx].2;
+        let ret_ty = mono_in(
+            tcx,
+            instance,
+            tcx.instance_mir(instance.def).local_decls[RETURN_PLACE].ty,
+        );
+        ty_contains_ptr(tcx, ret_ty)
+    });
+
+    // Memory the caller gave may be read by the caller, and a returned pointer may expose
+    // static data outside the module.
+    if caller_mem.is_none() && !data.is_empty() && !any_entry_returns_ptr {
+        prune::drop_stores_never_loaded(&mut functions, (data.base(), data.end()));
     }
 
     // A module whose code reads and writes no memory is given none, and its functions then
@@ -1349,47 +1390,82 @@ enum RecognizedIntrinsic {
     PtrWrappingSub,
 }
 
+fn ty_contains_ptr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    fn visit<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, seen: &mut HashSet<Ty<'tcx>>) -> bool {
+        if !seen.insert(ty) {
+            return false;
+        }
+        let typing_env = ty::TypingEnv::fully_monomorphized();
+        match *ty.kind() {
+            TyKind::RawPtr(..) | TyKind::Ref(..) => true,
+            TyKind::Array(elem, _) | TyKind::Slice(elem) | TyKind::Pat(elem, _) => {
+                visit(tcx, elem, seen)
+            }
+            TyKind::Tuple(fields) => fields.iter().any(|f| visit(tcx, f, seen)),
+            TyKind::Closure(_, args) => args
+                .as_closure()
+                .upvar_tys()
+                .iter()
+                .any(|f| visit(tcx, f, seen)),
+            TyKind::Adt(def, args) => def.all_fields().any(|f| {
+                visit(
+                    tcx,
+                    tcx.normalize_erasing_regions(typing_env, f.ty(tcx, args)),
+                    seen,
+                )
+            }),
+            _ => false,
+        }
+    }
+    visit(tcx, ty, &mut HashSet::new())
+}
+
 fn recognize_core_call<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Option<RecognizedIntrinsic> {
+    if !matches!(tcx.crate_name(def_id.krate).as_str(), "core" | "std") {
+        return None;
+    }
     let path = rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(def_id));
     if path == "core::intrinsics::arith_offset" || path == "core::intrinsics::offset" {
         return Some(RecognizedIntrinsic::PtrWrappingAdd);
     }
+    let is_ptr = path.contains("ptr::") || path.contains("*const") || path.contains("*mut");
+    let is_num = path.contains("num::") || path.contains("<impl ");
     if path.ends_with("::wrapping_add") {
-        if path.contains("ptr::") || path.contains("*const") || path.contains("*mut") {
+        if is_ptr {
             return Some(RecognizedIntrinsic::PtrWrappingAdd);
         }
-        return Some(RecognizedIntrinsic::WrappingAdd);
+        return is_num.then_some(RecognizedIntrinsic::WrappingAdd);
     }
     if path.ends_with("::wrapping_sub") {
-        if path.contains("ptr::") || path.contains("*const") || path.contains("*mut") {
+        if is_ptr {
             return Some(RecognizedIntrinsic::PtrWrappingSub);
         }
-        return Some(RecognizedIntrinsic::WrappingSub);
+        return is_num.then_some(RecognizedIntrinsic::WrappingSub);
     }
     if path.ends_with("::wrapping_mul") {
-        return Some(RecognizedIntrinsic::WrappingMul);
+        return is_num.then_some(RecognizedIntrinsic::WrappingMul);
     }
     if path.ends_with("::wrapping_shl") {
-        return Some(RecognizedIntrinsic::WrappingShl);
+        return is_num.then_some(RecognizedIntrinsic::WrappingShl);
     }
     if path.ends_with("::wrapping_shr") {
-        return Some(RecognizedIntrinsic::WrappingShr);
+        return is_num.then_some(RecognizedIntrinsic::WrappingShr);
     }
     if path.ends_with("::wrapping_neg") {
-        return Some(RecognizedIntrinsic::WrappingNeg);
+        return is_num.then_some(RecognizedIntrinsic::WrappingNeg);
     }
     if path == "core::ptr::read"
         || path == "std::ptr::read"
         || path.ends_with("::const_ptr::<impl *const T>::read")
         || path.ends_with("::mut_ptr::<impl *mut T>::read")
-        || path.ends_with(">::read")
+        || (is_ptr && path.ends_with(">::read"))
     {
         return Some(RecognizedIntrinsic::PtrRead);
     }
     if path == "core::ptr::write"
         || path == "std::ptr::write"
         || path.ends_with("::mut_ptr::<impl *mut T>::write")
-        || path.ends_with(">::write")
+        || (is_ptr && path.ends_with(">::write"))
     {
         return Some(RecognizedIntrinsic::PtrWrite);
     }
@@ -2705,7 +2781,12 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 }
             }
             Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
-                let PlaceRef::Mem { addr, ty, len } = self.place(place, env, instrs)? else {
+                let place_ref = if matches!(rv, Rvalue::RawPtr(..)) {
+                    self.place_raw(place, env, instrs)?
+                } else {
+                    self.place(place, env, instrs)?
+                };
+                let PlaceRef::Mem { addr, ty, len } = place_ref else {
                     return Err(format!("internal error: `{place:?}` has no address"));
                 };
                 let word = int_scalar_info(IntTy::U32);
@@ -2733,7 +2814,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     .tcx
                     .struct_lockstep_tails_for_codegen(from, to, typing_env);
                 let mut out = self.eval_operand_leaves(op, env, instrs)?;
-                if let TyKind::Array(_, len) = *from.kind() {
+                if let (TyKind::Array(_, len), TyKind::Slice(_)) = (from.kind(), to.kind()) {
                     let len = len.try_to_target_usize(self.tcx).ok_or_else(unsupported)?;
                     out.push((self.emit_const(instrs, IntTy::U32, len), word));
                 } else if let Some((vtable, _)) = indirect::vtable_for(self.tcx, from, to) {
@@ -2900,6 +2981,14 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     _ => (ty, false),
                 };
                 let layout = mem::layout_of(self.tcx, elem)?;
+                if !layout.is_sized() && name == "align_of_val" {
+                    let tail = self
+                        .tcx
+                        .struct_tail_for_codegen(ty, ty::TypingEnv::fully_monomorphized());
+                    if !matches!(tail.kind(), TyKind::Slice(_) | TyKind::Str) {
+                        return Err(format!("align_of_val on unsized type `{ty}` is not supported"));
+                    }
+                }
                 if !layout.is_sized() && name == "size_of_val" {
                     // What ends in a slice: as long as the slice makes it.
                     let [_, (len, _)] = self.eval_operand_leaves(args[0], env, instrs)?[..] else {
@@ -3329,6 +3418,10 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             TerminatorKind::Drop { place, target, .. } => {
                 let place_ty = self.mono(place.ty(body, tcx).ty);
                 let typing_env = ty::TypingEnv::fully_monomorphized();
+                let tail = tcx.struct_tail_for_codegen(place_ty, typing_env);
+                if matches!(tail.kind(), TyKind::Dynamic(..)) {
+                    return Err(format!("dropping a trait object `{place_ty}` is not supported"));
+                }
                 if place_ty.needs_drop(tcx, typing_env) {
                     // The drop glue takes the address of the value, and what a pointer to
                     // one holds besides.
@@ -3367,7 +3460,10 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 let arms: Vec<(u128, BasicBlock)> = targets.iter().collect();
                 let otherwise_bb = targets.otherwise();
 
-                if arms.len() == 1 && arms[0].0 == 0 {
+                if arms.is_empty() {
+                    let (target, args) = self.edge(otherwise_bb, &env, &mut instrs)?;
+                    TermV2::Jump { target, args }
+                } else if arms.len() == 1 && arms[0].0 == 0 {
                     // Fast path for `if cond` (`SwitchInt(cond) [0: else_bb, otherwise: then_bb]`)
                     let (else_ir, else_args) =
                         self.edge(arms[0].1, &env, &mut instrs)?;
@@ -3715,20 +3811,32 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         let ret_ty = self.mono(destination.ty(self.body, self.tcx).ty);
         let abi = RetAbi::of_ty(self.tcx, ret_ty)?;
         let mut built_in_place = false;
+        let mut copy_ret_to: Option<(MemAddr, MemAddr, u64, u64)> = None;
         let ret_area = match abi {
             RetAbi::Indirect(_) => {
                 let area = self.ret_area(env, instrs)?;
                 call_args.push(self.emit_addr(instrs, area));
                 Some(area)
             }
-            // The callee builds the result where it is assigned.
+            // The callee builds the result where it is assigned, unless it may alias an
+            // argument or caller-visible memory.
             RetAbi::Memory => {
                 let PlaceRef::Mem { addr, .. } = self.place_mut(destination, env, instrs)? else {
                     return Err(format!(
                         "internal error: `{destination:?}` is not in memory"
                     ));
                 };
-                call_args.push(self.emit_addr(instrs, addr));
+                let layout = mem::layout_of(self.tcx, ret_ty)?;
+                let (size, align) = (layout.size.bytes(), layout.align.bytes());
+                if size > 0
+                    && mem::mem_ret_may_alias(self.body, &self.plan.address_taken, destination, ops)
+                {
+                    let area = self.ret_area(env, instrs)?;
+                    call_args.push(self.emit_addr(instrs, area));
+                    copy_ret_to = Some((addr, area, size, align));
+                } else {
+                    call_args.push(self.emit_addr(instrs, addr));
+                }
                 built_in_place = true;
                 None
             }
@@ -3767,6 +3875,9 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             args: call_args,
         });
         if built_in_place {
+            if let Some((dst_addr, area, size, align)) = copy_ret_to {
+                self.copy_mem(instrs, dst_addr, area, size, align)?;
+            }
             return Ok(None);
         }
         Ok(Some(match (&abi, ret_area) {
@@ -3785,6 +3896,9 @@ fn lower_function_mir<'a, 'tcx>(
     takes_sp: bool,
     helpers: &'a mut ArithHelpers,
 ) -> Result<LoweredFn, String> {
+    if plan.frame_overflow {
+        return Err("stack frame exceeds 2 GiB".into());
+    }
     let body = tcx.instance_mir(instance.def);
     if let Some(spread) = body.spread_arg {
         // Its fields are the arguments, each on its own.

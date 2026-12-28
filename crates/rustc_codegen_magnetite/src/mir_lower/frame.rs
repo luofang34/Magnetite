@@ -298,7 +298,9 @@ fn known_values(
                         match (index, base) {
                             _ if op != BinOpV2::Add || !whole => None,
                             (Known::Other, _) => Some(within),
-                            (Known::Const(by), Known::Sp(_) | Known::At { .. }) => Some(fixed(by)),
+                            (Known::Const(by), Known::Sp(_) | Known::At { formed: ..0, .. }) => {
+                                Some(fixed(by))
+                            }
                             _ => None,
                         }
                     };
@@ -376,7 +378,7 @@ fn survey(f: &FunctionV2, info: &StackInfo, sp_callee: &impl Fn(u32) -> bool) ->
             .copied()
             .filter(move |s| s.0 <= formed && formed <= s.1)
     };
-    let escapes = |found: &mut Survey, value: u32| {
+    let escapes = |found: &mut Survey, value: u32, via_call: bool| {
         let formed = match known[value as usize] {
             // Nothing says which slots a stack pointer gets to once it is out of sight.
             Known::Sp(_) | Known::Indexed(_) => {
@@ -386,19 +388,36 @@ fn survey(f: &FunctionV2, info: &StackInfo, sp_callee: &impl Fn(u32) -> bool) ->
             }
             Known::At { formed, offset } => {
                 // An address moved out of the slot it was formed in may be anywhere.
-                let inside = |slot: (i32, i32)| slot.0 <= offset && offset <= slot.1;
-                found.lost |= formed < 0 && !around(formed).any(inside);
+                if formed >= 0 {
+                    found.lost |= offset < 0;
+                } else {
+                    let inside = |slot: (i32, i32)| slot.0 <= offset && offset <= slot.1;
+                    found.lost |= !around(formed).any(inside);
+                }
                 formed
             }
-            // Its array is in memory from where the address was made.
-            Known::Within { at, element, .. } => {
+            // Its array is in memory from where the address was made; non-call escapes
+            // may reach sibling fields in the enclosing slot.
+            Known::Within {
+                at, element, array, ..
+            } => {
                 found.lost |= at < element.0 || at > element.1;
+                if !via_call {
+                    let before = found.escaped.len();
+                    found
+                        .escaped
+                        .extend(slots.iter().copied().filter(|s| s.0 <= array.0 && array.1 <= s.1));
+                    found.lost |= found.escaped.len() == before;
+                }
                 return;
             }
             _ => return,
         };
         if formed >= 0 {
             found.above_escapes = true;
+            if formed == 0 {
+                found.escaped.extend(around(0));
+            }
             return;
         }
         let before = found.escaped.len();
@@ -416,16 +435,26 @@ fn survey(f: &FunctionV2, info: &StackInfo, sp_callee: &impl Fn(u32) -> bool) ->
                 found.lost |= matches!(address, Known::Indexed(_));
                 // What is read or written of an element is in the element.
                 if let Known::Within { at, element, .. } = address {
-                    let end = at.wrapping_add(width.bytes() as i32);
+                    let Some(end) = at.checked_add(width.bytes() as i32) else {
+                        found.lost = true;
+                        return;
+                    };
                     found.lost |= at < element.0 || end > element.1;
                 }
                 let (Some(formed), Some(offset)) = (address.formed(), address.offset()) else {
                     return;
                 };
-                let end = offset.wrapping_add(width.bytes() as i32);
+                let Some(end) = offset.checked_add(width.bytes() as i32) else {
+                    found.lost = true;
+                    return;
+                };
                 if formed >= 0 {
                     found.lost |= offset < 0;
                     found.above = found.above.max(end);
+                    return;
+                }
+                if offset.rem_euclid(width.bytes() as i32) != 0 {
+                    found.lost = true;
                     return;
                 }
                 if !around(formed).any(|slot| slot.0 <= offset && end <= slot.1) {
@@ -476,21 +505,21 @@ fn survey(f: &FunctionV2, info: &StackInfo, sp_callee: &impl Fn(u32) -> bool) ->
                             found.lost |= formed >= 0 || found.escaped.len() == before;
                         }
                         _ if known[*dst as usize] == Known::Other && !op.is_comparison() => {
-                            escapes(&mut found, *lhs);
-                            escapes(&mut found, *rhs);
+                            escapes(&mut found, *lhs, false);
+                            escapes(&mut found, *rhs, false);
                         }
                         _ => {}
                     }
                 }
                 InstrV2::Cast { dst, src, .. } => {
                     if known[*dst as usize] == Known::Other {
-                        escapes(&mut found, *src);
+                        escapes(&mut found, *src, false);
                     }
                 }
                 InstrV2::Load { addr, width, .. } => access(&mut found, *addr, *width, false),
                 InstrV2::Store { addr, val, width } => {
                     access(&mut found, *addr, *width, true);
-                    escapes(&mut found, *val);
+                    escapes(&mut found, *val, false);
                 }
                 InstrV2::Call { callee, args, .. } => {
                     let passed = if sp_callee(*callee) {
@@ -508,20 +537,20 @@ fn survey(f: &FunctionV2, info: &StackInfo, sp_callee: &impl Fn(u32) -> bool) ->
                         found.plain_calls.push(*callee as usize);
                         &args[..]
                     };
-                    passed.iter().for_each(|arg| escapes(&mut found, *arg));
+                    passed.iter().for_each(|arg| escapes(&mut found, *arg, true));
                 }
             }
         }
         match &block.term {
-            TermV2::Return { val } => escapes(&mut found, *val),
-            TermV2::BrIf { cond, .. } => escapes(&mut found, *cond),
+            TermV2::Return { val } => escapes(&mut found, *val, false),
+            TermV2::BrIf { cond, .. } => escapes(&mut found, *cond, false),
             TermV2::Jump { .. } | TermV2::Trap => {}
         }
         for (target, args) in targets(&block.term) {
             let params = &f.blocks[target as usize].params;
             for (&param, &arg) in params.iter().zip(args) {
                 if known[param as usize] == Known::Other {
-                    escapes(&mut found, arg);
+                    escapes(&mut found, arg, false);
                 }
             }
         }
@@ -1388,5 +1417,247 @@ mod tests {
         let (f, info) = halves_in_elements(1);
         let before = module(vec![f]);
         assert_eq!(kept_in_values(&before, &[info], &INPUTS), before);
+    }
+
+    #[test]
+    fn within_i32_wraparound_keeps_frame_in_memory() {
+        let mut w = Writer::default();
+        let x = w.value(U32);
+        let sp = w.constant(TOP as u32);
+        let beside = w.at(sp, -8);
+        let one = w.value(IntTy::U64);
+        w.instrs.push(InstrV2::Const {
+            dst: one,
+            ty: IntTy::U64,
+            val: 1,
+        });
+        w.store(beside, MemWidth::DWord, one);
+        let sum = w.binary(BinOpV2::Add, sp, x);
+        let ptr = w.at(sum, 0x7FFF_FFF8);
+        let n99 = w.value(IntTy::U64);
+        w.instrs.push(InstrV2::Const {
+            dst: n99,
+            ty: IntTy::U64,
+            val: 99,
+        });
+        w.store(ptr, MemWidth::DWord, n99);
+        let loaded = w.load(beside, MemWidth::DWord, false, IntTy::U64);
+        let res = w.value(U32);
+        w.instrs.push(InstrV2::Cast {
+            dst: res,
+            op: CastOp::Trunc,
+            src_ty: IntTy::U64,
+            dst_ty: U32,
+            src: loaded,
+        });
+        let block = w.block(vec![x], TermV2::Return { val: res });
+        let before = module(vec![w.function(1, vec![block])]);
+        let info = StackInfo {
+            root: Some(sp),
+            taken: Vec::new(),
+            slots: vec![(sp, -32, 0)],
+            indexed: vec![Indexed {
+                sum,
+                base: sp,
+                array: (-32, -16),
+                stride: 4,
+            }],
+        };
+        let mut after = before.clone();
+        keep_frames_in_values(&mut after.functions, &[info]);
+        let mem = vec![0u8; TOP as usize];
+        let got = eval_v2_module(&after, 0, &[0x8000_0000], &mem, 10_000)
+            .unwrap()
+            .value;
+        assert_eq!(got, 99);
+    }
+
+    #[test]
+    fn at_i32_wraparound_keeps_oob_trap() {
+        let mut w = Writer::default();
+        let sp = w.constant(TOP as u32);
+        let p = w.at(sp, -16);
+        let q = w.at(p, 0x8000_0008u32 as i32);
+        let n42 = w.value(IntTy::U64);
+        w.instrs.push(InstrV2::Const {
+            dst: n42,
+            ty: IntTy::U64,
+            val: 42,
+        });
+        w.store(q, MemWidth::DWord, n42);
+        let v = w.load(q, MemWidth::DWord, false, IntTy::U64);
+        let res = w.value(U32);
+        w.instrs.push(InstrV2::Cast {
+            dst: res,
+            op: CastOp::Trunc,
+            src_ty: IntTy::U64,
+            dst_ty: U32,
+            src: v,
+        });
+        let block = w.block(vec![], TermV2::Return { val: res });
+        let before = module(vec![w.function(0, vec![block])]);
+        let info = StackInfo {
+            root: Some(sp),
+            taken: Vec::new(),
+            slots: vec![(sp, -16, 0)],
+            indexed: Vec::new(),
+        };
+        let mut after = before.clone();
+        keep_frames_in_values(&mut after.functions, &[info]);
+        let mem = vec![0u8; TOP as usize];
+        assert_eq!(
+            eval_v2_module(&after, 0, &[], &mem, 10_000),
+            eval_v2_module(&before, 0, &[], &mem, 10_000)
+        );
+    }
+
+    #[test]
+    fn pointer_formed_at_or_above_sp_escaping_below_keeps_frame() {
+        for (start, sub) in [(0i32, 4i32), (4i32, 8i32)] {
+            let mut w = Writer::default();
+            let (sp, zero) = (w.value(U32), w.value(U32));
+            let x_addr = w.at(sp, -4);
+            let one = w.constant(1);
+            w.store(x_addr, MemWidth::Word, one);
+            let p = w.at(sp, start);
+            let q = w.at(p, -sub);
+            let z = w.binary(BinOpV2::Add, q, zero);
+            let n99 = w.constant(99);
+            w.store(z, MemWidth::Word, n99);
+            let v = w.load(x_addr, MemWidth::Word, false, U32);
+            let block = w.block(vec![sp, zero], TermV2::Return { val: v });
+            let before = module(vec![w.function(2, vec![block])]);
+            let info = StackInfo {
+                root: Some(sp),
+                taken: Vec::new(),
+                slots: vec![(sp, -8, 0)],
+                indexed: Vec::new(),
+            };
+            let mut after = before.clone();
+            keep_frames_in_values(&mut after.functions, &[info]);
+            let mem = vec![0u8; TOP as usize];
+            let got = eval_v2_module(&after, 0, &[TOP, 0], &mem, 10_000)
+                .unwrap()
+                .value;
+            assert_eq!(got, 99, "start={start}, sub={sub}");
+        }
+    }
+
+    #[test]
+    fn pointer_formed_at_sp_zero_escapes_top_slot() {
+        let mut w = Writer::default();
+        let (sp, neg4) = (w.value(U32), w.value(U32));
+        let x_addr = w.at(sp, -4);
+        let one = w.constant(1);
+        w.store(x_addr, MemWidth::Word, one);
+        let p = w.at(sp, 0);
+        let z = w.binary(BinOpV2::Add, p, neg4);
+        let n99 = w.constant(99);
+        w.store(z, MemWidth::Word, n99);
+        let v = w.load(x_addr, MemWidth::Word, false, U32);
+        let block = w.block(vec![sp, neg4], TermV2::Return { val: v });
+        let before = module(vec![w.function(2, vec![block])]);
+        let info = StackInfo {
+            root: Some(sp),
+            taken: Vec::new(),
+            slots: vec![(sp, -8, 0)],
+            indexed: Vec::new(),
+        };
+        let mut after = before.clone();
+        keep_frames_in_values(&mut after.functions, &[info]);
+        let mem = vec![0u8; TOP as usize];
+        let got = eval_v2_module(&after, 0, &[TOP, (-4i32) as u32 as u64], &mem, 10_000)
+            .unwrap()
+            .value;
+        assert_eq!(got, 99);
+    }
+
+    #[test]
+    fn misaligned_frame_access_keeps_trap() {
+        let mut w = Writer::default();
+        let x = w.value(U32);
+        let sp = w.constant(TOP as u32);
+        let addr = w.at(sp, -15);
+        w.store(addr, MemWidth::Word, x);
+        let v = w.load(addr, MemWidth::Word, false, U32);
+        let block = w.block(vec![x], TermV2::Return { val: v });
+        let before = module(vec![w.function(1, vec![block])]);
+        let info = StackInfo {
+            root: Some(sp),
+            taken: Vec::new(),
+            slots: vec![(sp, -16, 0)],
+            indexed: Vec::new(),
+        };
+        let mut after = before.clone();
+        keep_frames_in_values(&mut after.functions, &[info]);
+        let mem = vec![0u8; TOP as usize];
+        assert_eq!(
+            eval_v2_module(&after, 0, &[42], &mem, 10_000),
+            eval_v2_module(&before, 0, &[42], &mem, 10_000)
+        );
+    }
+
+    #[test]
+    fn prune_keeps_stack_info_slots_alive() {
+        use super::super::prune;
+        // Callee(arg): stores 99 at arg + 8.
+        let mut cw = Writer::default();
+        let carg = cw.value(U32);
+        let dst = cw.at(carg, 8);
+        let n99 = cw.constant(99);
+        cw.store(dst, MemWidth::Word, n99);
+        let cblock = cw.block(vec![carg], TermV2::Return { val: n99 });
+        let callee = cw.function(1, vec![cblock]);
+
+        // Caller: loop header has duplicate sp params `[own_sp, dead_sp]`;
+        // `dead_sp` owns slot [-16, 0), `own_sp` owns narrower [-16, -8) and [-8, 0).
+        let mut w = Writer::default();
+        let flag = w.value(U32);
+        let root_sp = w.constant(TOP as u32);
+        let entry = w.block(
+            vec![flag],
+            TermV2::Jump {
+                target: 1,
+                args: vec![flag, root_sp, root_sp],
+            },
+        );
+        let (f2, own_sp, dead_sp) = (w.value(U32), w.value(U32), w.value(U32));
+        let a = w.at(own_sp, -16);
+        let b = w.at(own_sp, -8);
+        let one = w.constant(1);
+        let two = w.constant(2);
+        w.store(a, MemWidth::Word, one);
+        w.store(b, MemWidth::Word, two);
+        w.call(1, &[a]);
+        let res = w.load(b, MemWidth::Word, false, U32);
+        let zero = w.constant(0);
+        let loop_bb = w.block(
+            vec![f2, own_sp, dead_sp],
+            TermV2::BrIf {
+                cond: f2,
+                then_target: 1,
+                then_args: vec![zero, own_sp, dead_sp],
+                else_target: 2,
+                else_args: vec![res],
+            },
+        );
+        let ret_v = w.value(U32);
+        let done = w.block(vec![ret_v], TermV2::Return { val: ret_v });
+        let caller = w.function(1, vec![entry, loop_bb, done]);
+
+        let mut m = module(vec![caller, callee]);
+        let mut info = StackInfo {
+            root: Some(root_sp),
+            taken: vec![dead_sp],
+            slots: vec![(dead_sp, -16, 0), (own_sp, -16, -8), (own_sp, -8, 0)],
+            indexed: Vec::new(),
+        };
+        let mem = vec![0u8; TOP as usize];
+        let want = eval_v2_module(&m, 0, &[0], &mem, 10_000).unwrap().value;
+        assert_eq!(want, 99);
+        prune::drop_unread_with_stack(&mut m.functions[0], &mut info);
+        keep_frames_in_values(&mut m.functions, &[info, StackInfo::default()]);
+        let got = eval_v2_module(&m, 0, &[0], &mem, 10_000).unwrap().value;
+        assert_eq!(got, 99);
     }
 }

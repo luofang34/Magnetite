@@ -244,11 +244,12 @@ fn inline_at(
         if let TermV2::Return { val } = body.term {
             // What the call returned is the value the body ends in.
             let result = map(val);
-            let map = |v: u32| if v == dst { result } else { v };
+            let dst_map = |v: u32| if v == dst { result } else { v };
             calling
                 .instrs
-                .extend(rest.iter().map(|i| map_instr(i, &map)));
-            calling.term = map_term(&calling.term, &map, &|b| b);
+                .extend(rest.iter().map(|i| map_instr(i, &dst_map)));
+            calling.term = map_term(&calling.term, &dst_map, &|b| b);
+            info.rename(&dst_map);
         } else {
             calling.term = TermV2::Trap;
         }
@@ -352,6 +353,7 @@ fn inline_at(
             instrs: rest.iter().map(|i| map_instr(i, &map)).collect(),
             term: map_term(&term, &map, &moved),
         });
+        info.rename(&map);
     }
     caller.blocks.splice(block + 1..block + 1, blocks);
     info.take_in(callee_info, &in_body);

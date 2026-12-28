@@ -50,7 +50,7 @@ fn know(known: &Knowledge, value: u32) -> Known {
 fn made(instr: &InstrV2, known: &Knowledge) -> Option<Known> {
     use Known::{Const, Sum};
     match *instr {
-        InstrV2::Const { val, .. } => Some(Const(val)),
+        InstrV2::Const { ty, val, .. } => Some(Const(val & ty.mask())),
         InstrV2::Copy { src, .. } => Some(know(known, src)),
         InstrV2::Binary {
             op,
@@ -137,7 +137,8 @@ fn known_at_end(
     before: usize,
 ) -> Knowledge {
     let mut known = Knowledge::new();
-    if let ([from], true) = (&ways_in[block][..], before > 0) {
+    if block != 0 {
+        if let ([from], true) = (&ways_in[block][..], before > 0) {
         let earlier = known_at_end(f, *from, ways_in, root, before - 1);
         let mut given = None;
         for (target, args) in edges(&f.blocks[*from].term) {
@@ -146,8 +147,9 @@ fn known_at_end(
             }
         }
         let given = given.unwrap_or_default();
-        for (&param, given) in f.blocks[block].params.iter().zip(given) {
-            known.extend(given.map(|given| (param, given)));
+            for (&param, given) in f.blocks[block].params.iter().zip(given) {
+                known.extend(given.map(|given| (param, given)));
+            }
         }
     }
     for instr in &f.blocks[block].instrs {
@@ -948,5 +950,83 @@ mod tests {
             assert_eq!(made, Some((BinOpV2::Add, copy.base)));
             assert_ne!((copy.sum, copy.base), (sum, base));
         }
+    }
+
+    #[test]
+    fn block_zero_entry_is_not_assumed_from_its_back_edge() {
+        // B0(p0, p1) -> B1(p0, p1); B1 is an inner loop with back-edge B2 -> B1;
+        // B3 is the outer latch jumping back to B0(0, 1) when p0 == 0.
+        let mut b = Build::new();
+        let (inner, at_inner) = b.block(2);
+        let (step, in_step) = b.block(2);
+        let (latch, at_latch) = b.block(1);
+        let (done, at_done) = b.block(1);
+        b.jump(inner, &[0, 1]);
+        b.enter(inner);
+        let same = b.op(BinOpV2::Eq, at_inner[0], at_inner[1]);
+        b.branch(same, (latch, &[at_inner[0]]), (step, &at_inner));
+        b.enter(step);
+        let next = b.op_const(BinOpV2::Add, in_step[0], 1);
+        b.jump(inner, &[next, in_step[1]]);
+        b.enter(latch);
+        let c0 = b.konst(0);
+        let c1 = b.konst(1);
+        let again = b.op(BinOpV2::Eq, at_latch[0], c0);
+        b.branch(again, (0, &[c0, c1]), (done, &[at_latch[0]]));
+        b.enter(done);
+        b.ret(at_done[0]);
+        let before = b.module();
+        assert!(validate_v2_module(&before));
+        let mut after = before.clone();
+        write_out_loops(&mut after.functions[0], &mut StackInfo::default());
+        assert!(validate_v2_module(&after));
+        let mem = vec![0u8; MEM as usize];
+        let run = |m: &ModuleV2| eval_v2_module(m, 0, &[5, 5], &mem, 10_000).unwrap().value;
+        assert_eq!(run(&after), run(&before));
+    }
+
+    #[test]
+    fn unmasked_narrow_const_is_masked_before_branching() {
+        let mut b = Build::new();
+        let cond = b.types.len() as u32;
+        b.types.push(magnetite_ir_v2::IntTy::U8);
+        b.blocks[0].instrs.push(InstrV2::Const {
+            dst: cond,
+            ty: magnetite_ir_v2::IntTy::U8,
+            val: 0x100,
+        });
+        let zero = b.konst(0);
+        let (head, at_head) = b.block(2);
+        let (body, in_body) = b.block(2);
+        let (done, at_done) = b.block(1);
+        b.blocks[head as usize].params[0] = cond_param(&mut b.types);
+        let head_cond = b.blocks[head as usize].params[0];
+        let head_i = at_head[1];
+        b.blocks[body as usize].params[0] = cond_param(&mut b.types);
+        let body_cond = b.blocks[body as usize].params[0];
+        let body_i = in_body[1];
+        b.jump(head, &[cond, zero]);
+        b.enter(head);
+        let early = b.konst(100);
+        b.branch(
+            head_cond,
+            (done, &[early]),
+            (body, &[head_cond, head_i]),
+        );
+        b.enter(body);
+        let more = b.op_const(BinOpV2::LtU, body_i, 1);
+        let next = b.op_const(BinOpV2::Add, body_i, 1);
+        let late = b.konst(200);
+        b.branch(more, (head, &[body_cond, next]), (done, &[late]));
+        b.enter(done);
+        b.ret(at_done[0]);
+
+        fn cond_param(types: &mut Vec<magnetite_ir_v2::IntTy>) -> u32 {
+            types.push(magnetite_ir_v2::IntTy::U8);
+            types.len() as u32 - 1
+        }
+        let before = b.module();
+        let after = written(&before);
+        assert_eq!(loops_left(&after), 0);
     }
 }

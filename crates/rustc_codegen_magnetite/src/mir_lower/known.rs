@@ -301,11 +301,75 @@ impl Seen {
     }
 }
 
+/// Marks values in `f` derived from any constant in `addresses` so `known` keeps them
+/// opaque while `frame` still needs to track stack provenance.
+fn stack_derived(f: &FunctionV2, addresses: &[u32]) -> Vec<bool> {
+    let mut derived = vec![false; f.value_types.len()];
+    if addresses.is_empty() {
+        return derived;
+    }
+    for &addr in addresses {
+        if let Some(slot) = derived.get_mut(addr as usize) {
+            *slot = true;
+        }
+    }
+    loop {
+        let mut changed = false;
+        let mark = |derived: &mut [bool], changed: &mut bool, v: u32| {
+            if let Some(slot) = derived.get_mut(v as usize) {
+                *changed |= !std::mem::replace(slot, true);
+            }
+        };
+        for block in &f.blocks {
+            for instr in &block.instrs {
+                match *instr {
+                    InstrV2::Copy { dst, src } | InstrV2::Cast { dst, src, .. }
+                        if derived[src as usize] =>
+                    {
+                        mark(&mut derived, &mut changed, dst);
+                    }
+                    InstrV2::Binary {
+                        dst, op, lhs, rhs, ..
+                    } if !op.is_comparison()
+                        && (derived[lhs as usize] || derived[rhs as usize]) =>
+                    {
+                        mark(&mut derived, &mut changed, dst);
+                    }
+                    _ => {}
+                }
+            }
+            let targets = match &block.term {
+                TermV2::Jump { target, args } => vec![(*target, args)],
+                TermV2::BrIf {
+                    then_target,
+                    then_args,
+                    else_target,
+                    else_args,
+                    ..
+                } => vec![(*then_target, then_args), (*else_target, else_args)],
+                TermV2::Return { .. } | TermV2::Trap => Vec::new(),
+            };
+            for (target, args) in targets {
+                let params = &f.blocks[target as usize].params;
+                for (&param, &arg) in params.iter().zip(args) {
+                    if derived[arg as usize] {
+                        mark(&mut derived, &mut changed, param);
+                    }
+                }
+            }
+        }
+        if !changed {
+            return derived;
+        }
+    }
+}
+
 fn look(
     f: &FunctionV2,
     block: &BlockV2,
     entry: &Entry,
     addresses: &[u32],
+    derived: &[bool],
     data: &StaticData,
 ) -> Seen {
     let mut seen = Seen::default();
@@ -355,8 +419,10 @@ fn look(
                 dst_ty,
                 addr,
             } => {
-                // Static data is what it was written as.
-                let at = seen.ranges[&addr].single();
+                // Static data is what it was written as, unless `addr` tracks a stack pointer.
+                let at = (!derived[addr as usize])
+                    .then(|| seen.ranges[&addr].single())
+                    .flatten();
                 let held = at.and_then(|at| data.read(u32::try_from(at).ok()?, width));
                 let range = match held {
                     Some(raw) => {
@@ -733,7 +799,12 @@ impl Reached {
 }
 
 /// What is known on the way into each block of `f` that can be reached.
-fn entries(f: &FunctionV2, addresses: &[u32], data: &StaticData) -> Option<Vec<Option<Entry>>> {
+fn entries(
+    f: &FunctionV2,
+    addresses: &[u32],
+    derived: &[bool],
+    data: &StaticData,
+) -> Option<Vec<Option<Entry>>> {
     let tys = |block: &BlockV2| -> Vec<IntTy> {
         let ty = |&param: &u32| f.value_types[param as usize];
         block.params.iter().map(ty).collect()
@@ -761,7 +832,7 @@ fn entries(f: &FunctionV2, addresses: &[u32], data: &StaticData) -> Option<Vec<O
         }
         let entry = known[b].as_ref()?.entry.clone();
         let block = &f.blocks[b];
-        let seen = look(f, block, &entry, addresses, data);
+        let seen = look(f, block, &entry, addresses, derived, data);
         for (cond, target, args) in ways(block, &seen) {
             let Some(edge) = along(f, block, (&entry, &seen), cond, args) else {
                 continue;
@@ -814,7 +885,8 @@ pub(super) fn settle(
     addresses: &[u32],
     data: &StaticData,
 ) -> bool {
-    let Some(known) = entries(f, addresses, data) else {
+    let derived = stack_derived(f, addresses);
+    let Some(known) = entries(f, addresses, &derived, data) else {
         return false;
     };
     let mut changed = false;
@@ -823,7 +895,7 @@ pub(super) fn settle(
             continue;
         };
         let block = &f.blocks[b];
-        let seen = look(f, block, entry, addresses, data);
+        let seen = look(f, block, entry, addresses, &derived, data);
         let open: Vec<(u32, Vec<u32>)> = ways(block, &seen)
             .into_iter()
             .filter(|&(cond, _, args)| along(f, block, (entry, &seen), cond, args).is_some())
@@ -837,7 +909,7 @@ pub(super) fn settle(
             .params
             .iter()
             .zip(&entry.ranges)
-            .filter(|(param, _)| read.contains(param))
+            .filter(|(param, _)| read.contains(param) && !derived[**param as usize])
             .filter_map(|(&param, range)| Some((param, range.single()?)))
             .filter(|&(param, val)| small(f.value_types[param as usize], val))
             .collect();
@@ -879,7 +951,8 @@ pub(super) fn settle(
                 InstrV2::Load { dst, .. } => seen.ranges[dst].single().map(|val| (*dst, val)),
                 _ => None,
             };
-            let pinned = pinned.filter(|&(dst, val)| small(ty(dst), val));
+            let pinned =
+                pinned.filter(|&(dst, val)| !derived[dst as usize] && small(ty(dst), val));
             instrs.push(match pinned.or(read) {
                 Some((dst, val)) => {
                     changed = true;
@@ -1417,5 +1490,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn comparison_narrowed_stack_pointer_stays_a_sum_for_frame() {
+        use super::super::frame;
+        let mut b = Build::new();
+        let (entry, _) = b.block(0);
+        let (then_bb, then_p) = b.block(2);
+        let (join, join_sp) = b.block(1);
+        let sp = b.konst(entry, 0x400);
+        let p = b.op_const(entry, BinOpV2::Sub, sp, 4);
+        let one = b.konst(entry, 1);
+        b.blocks[entry].instrs.push(InstrV2::Store {
+            width: MemWidth::Word,
+            addr: p,
+            val: one,
+        });
+        let eq = b.op_const(entry, BinOpV2::Eq, p, 0x3FC);
+        b.branch(entry, eq, (then_bb, &[p, sp]), (join, &[sp]));
+        let n99 = b.konst(then_bb, 99);
+        b.blocks[then_bb].instrs.push(InstrV2::Store {
+            width: MemWidth::Word,
+            addr: then_p[0],
+            val: n99,
+        });
+        b.jump(then_bb, join, &[then_p[1]]);
+        let addr = b.op_const(join, BinOpV2::Sub, join_sp[0], 4);
+        let loaded = b.value(U32);
+        b.blocks[join].instrs.push(InstrV2::Load {
+            dst: loaded,
+            width: MemWidth::Word,
+            signed: false,
+            dst_ty: U32,
+            addr,
+        });
+        b.ret(join, loaded);
+        let mut m = b.module();
+        m.mem_size = 0x400;
+        let info = StackInfo {
+            root: Some(sp),
+            taken: Vec::new(),
+            slots: vec![(sp, -4, 0)],
+            indexed: Vec::new(),
+        };
+        let mem = vec![0u8; 0x400];
+        let want = eval_v2_module(&m, 0, &[], &mem, 10_000).unwrap().value;
+        assert_eq!(want, 99);
+        let empty = StaticData::new(0);
+        settle(&mut m.functions[0], &[], &[sp], &empty);
+        prune::drop_unread(&mut m.functions[0]);
+        frame::keep_frames_in_values(&mut m.functions, &[info]);
+        let got = eval_v2_module(&m, 0, &[], &mem, 10_000).unwrap().value;
+        assert_eq!(got, want);
     }
 }

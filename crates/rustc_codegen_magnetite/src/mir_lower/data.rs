@@ -78,9 +78,17 @@ impl StaticData {
         self.bytes.is_empty()
     }
 
+    pub fn base(&self) -> u32 {
+        self.base
+    }
+
     /// The first address past the data, a multiple of 8.
     pub fn end(&self) -> u32 {
-        self.base + self.bytes.len().next_multiple_of(8) as u32
+        let len = u32::try_from(self.bytes.len().next_multiple_of(8))
+            .expect("static data size exceeds 4 GiB");
+        self.base
+            .checked_add(len)
+            .expect("static data extends past 4 GiB")
     }
 
     /// What a load of `width` at `addr` finds, before it is extended: the data holds all
@@ -91,7 +99,7 @@ impl StaticData {
         let bytes = self.bytes.get(start..start.checked_add(len)?)?;
         let mut le = [0u8; 8];
         le[..len].copy_from_slice(bytes);
-        (start % len == 0).then_some(u64::from_le_bytes(le))
+        (addr % (len as u32) == 0).then_some(u64::from_le_bytes(le))
     }
 
     /// `len` bytes of allocation `id` from `offset`, each pointer among them replaced by the
@@ -151,12 +159,26 @@ impl StaticData {
         }
         let start = self.bytes.len().next_multiple_of(align);
         let len = alloc.len();
-        self.bytes.resize(start + len, 0);
-        let at = self.base + start as u32;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| "static data exceeds addressable memory".to_string())?;
+        let end_aligned = end.next_multiple_of(8);
+        let start_u32 =
+            u32::try_from(start).map_err(|_| "static data exceeds 4 GiB".to_string())?;
+        let end_u32 =
+            u32::try_from(end_aligned).map_err(|_| "static data exceeds 4 GiB".to_string())?;
+        let at = self
+            .base
+            .checked_add(start_u32)
+            .ok_or_else(|| "static data extends past 4 GiB".to_string())?;
+        if self.base.checked_add(end_u32).is_none() {
+            return Err("static data extends past 4 GiB".into());
+        }
+        self.bytes.resize(end, 0);
         // Before its pointers are followed: allocations may point at each other.
         self.placed.insert(id, at);
         let (bytes, _) = self.alloc_bytes(tcx, numbers, id, 0, len as u64)?;
-        self.bytes[start..start + len].copy_from_slice(&bytes);
+        self.bytes[start..end].copy_from_slice(&bytes);
         Ok(at)
     }
 
@@ -186,7 +208,12 @@ impl StaticData {
             let mut instrs = Vec::new();
             for (i, &word) in words.iter().enumerate().skip(first).take(WORDS_PER_BLOCK) {
                 let val = konst(&mut instrs, word);
-                let addr = konst(&mut instrs, self.base + 4 * i as u32);
+                let byte_off = u32::try_from(i)
+                    .ok()
+                    .and_then(|idx| idx.checked_mul(4))
+                    .and_then(|off| self.base.checked_add(off))
+                    .expect("static data extends past 4 GiB");
+                let addr = konst(&mut instrs, byte_off);
                 instrs.push(InstrV2::Store {
                     width: MemWidth::Word,
                     addr,
@@ -216,5 +243,19 @@ impl StaticData {
             ret_ty: IntTy::U32,
             blocks,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_checks_address_alignment_not_just_offset() {
+        let data = StaticData::holding(3, &[1, 2, 3, 4]);
+        assert_eq!(data.read(3, MemWidth::Word), None);
+        assert_eq!(data.read(5, MemWidth::Half), None);
+        assert_eq!(data.read(4, MemWidth::Half), Some(0x0302));
+        assert_eq!(data.read(3, MemWidth::Byte), Some(1));
     }
 }

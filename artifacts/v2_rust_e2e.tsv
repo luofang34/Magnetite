@@ -20,7 +20,7 @@ insns	app_crc32_table	rv32i	rustc-llvm-O3	68336
 insns	app_fir_filter	rv32i	magnetite	199104
 insns	app_fir_filter	rv32i	rustc-llvm-O0	1972608
 insns	app_fir_filter	rv32i	rustc-llvm-O3	112896
-insns	app_matrix	rv32i	magnetite	990202
+insns	app_matrix	rv32i	magnetite	1001722
 insns	app_matrix	rv32i	rustc-llvm-O0	2218872
 insns	app_matrix	rv32i	rustc-llvm-O3	1226128
 insns	app_ring_buffer	rv32i	magnetite	184546
@@ -131,7 +131,7 @@ insns	cmp_ordering	rv32i	rustc-llvm-O3	2432
 insns	const_aggregates	rv32i	magnetite	2183
 insns	const_aggregates	rv32i	rustc-llvm-O0	4706
 insns	const_aggregates	rv32i	rustc-llvm-O3	1988
-insns	const_local_table	rv32i	magnetite	53496
+insns	const_local_table	rv32i	magnetite	54648
 insns	const_local_table	rv32i	rustc-llvm-O0	307383
 insns	const_local_table	rv32i	rustc-llvm-O3	179575
 insns	div_const_signed	rv32i	magnetite	593876
@@ -164,7 +164,7 @@ insns	dyn_mut_state	rv32i	rustc-llvm-O3	41520
 insns	dyn_shapes	rv32i	magnetite	53686
 insns	dyn_shapes	rv32i	rustc-llvm-O0	100579
 insns	dyn_shapes	rv32i	rustc-llvm-O3	66551
-insns	dyn_supertrait	rv32i	magnetite	39154
+insns	dyn_supertrait	rv32i	magnetite	37784
 insns	dyn_supertrait	rv32i	rustc-llvm-O0	66780
 insns	dyn_supertrait	rv32i	rustc-llvm-O3	20596
 insns	dyn_trait	rv32i	magnetite	806
@@ -506,7 +506,7 @@ size	app_crc32_table	rv32i	rustc-llvm-O3	696
 size	app_fir_filter	rv32i	magnetite	748
 size	app_fir_filter	rv32i	rustc-llvm-O0	1972
 size	app_fir_filter	rv32i	rustc-llvm-O3	464
-size	app_matrix	rv32i	magnetite	1504
+size	app_matrix	rv32i	magnetite	1560
 size	app_matrix	rv32i	rustc-llvm-O0	4084
 size	app_matrix	rv32i	rustc-llvm-O3	2564
 size	app_ring_buffer	rv32i	magnetite	1912
@@ -617,7 +617,7 @@ size	cmp_ordering	rv32i	rustc-llvm-O3	172
 size	const_aggregates	rv32i	magnetite	196
 size	const_aggregates	rv32i	rustc-llvm-O0	384
 size	const_aggregates	rv32i	rustc-llvm-O3	128
-size	const_local_table	rv32i	magnetite	1732
+size	const_local_table	rv32i	magnetite	1804
 size	const_local_table	rv32i	rustc-llvm-O0	2676
 size	const_local_table	rv32i	rustc-llvm-O3	1792
 size	div_const_signed	rv32i	magnetite	2312
@@ -650,7 +650,7 @@ size	dyn_mut_state	rv32i	rustc-llvm-O3	944
 size	dyn_shapes	rv32i	magnetite	1068
 size	dyn_shapes	rv32i	rustc-llvm-O0	2152
 size	dyn_shapes	rv32i	rustc-llvm-O3	1080
-size	dyn_supertrait	rv32i	magnetite	1464
+size	dyn_supertrait	rv32i	magnetite	1420
 size	dyn_supertrait	rv32i	rustc-llvm-O0	3628
 size	dyn_supertrait	rv32i	rustc-llvm-O3	784
 size	dyn_trait	rv32i	magnetite	76
