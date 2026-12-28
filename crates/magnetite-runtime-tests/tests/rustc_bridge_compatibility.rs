@@ -2337,6 +2337,94 @@ fn eval_fn(m: &magnetite_ir_v2::ModuleV2, name: &str, args: &[u64]) -> (u64, Vec
 }
 
 #[test]
+fn rustc_bridge_unroll_and_frame_source_tests() {
+    // Unroll edge cases from Rust source: nested loop back to bb0, counted array fill/sum,
+    // pointer walk, early break, step > 1, zero-trip loop, and wrapping counter.
+    let unroll_src = r#"#![no_std]
+pub fn outer_loop_inner_while(mut a: u32, mut b: u32) -> u32 {
+    loop {
+        while a != b {
+            a = a.wrapping_add(1);
+        }
+        if a != 0 {
+            return a;
+        }
+        a = 0;
+        b = 1;
+    }
+}
+
+pub fn unroll_shapes(x: u32) -> u32 {
+    let mut arr = [0u32; 8];
+    let mut i = 0usize;
+    while i < 8 {
+        arr[i] = x.wrapping_add(i as u32);
+        i += 1;
+    }
+    let mut sum = 0u32;
+    let mut p: *const u32 = arr.as_ptr();
+    let mut k = 0usize;
+    while k < 8 {
+        sum = sum.wrapping_add(unsafe { *p });
+        p = unsafe { p.add(1) };
+        k += 1;
+    }
+    let mut early = 0u32;
+    for j in 0..8u32 {
+        if j == (x & 7) {
+            early = j;
+            break;
+        }
+    }
+    let mut step2 = 0u32;
+    let mut s = 0u32;
+    while s < 8 {
+        step2 = step2.wrapping_add(arr[s as usize]);
+        s += 2;
+    }
+    let mut zero_trip = 7u32;
+    for z in 5..5u32 {
+        zero_trip = z;
+    }
+    let mut wrap = u32::MAX - 2;
+    let mut trips = 0u32;
+    for _ in 0..5u32 {
+        wrap = wrap.wrapping_add(1);
+        trips = trips.wrapping_add(wrap & 1);
+    }
+    sum ^ (early << 4) ^ step2 ^ zero_trip ^ trips
+}
+"#;
+    for opt in ["0", "2"] {
+        let (m, fx) = compile_inline_rust_with_env(unroll_src, opt, &[], &[]).unwrap();
+        assert_eq!(eval_fn(&m, "outer_loop_inner_while", &[5, 5]).0, 5);
+        assert_eq!(eval_fn(&m, "outer_loop_inner_while", &[0, 0]).0, 1);
+        let zeros = vec![0u8; fx.mem_size as usize];
+        assert_dual_engine_eq(&fx, "outer_loop_inner_while", &[5, 5], &zeros, 5, &zeros);
+        for x in [0u32, 3, 7, 19, 100] {
+            let mut arr = [0u32; 8];
+            for i in 0..8 {
+                arr[i] = x.wrapping_add(i as u32);
+            }
+            let sum: u32 = arr.iter().fold(0u32, |a, &b| a.wrapping_add(b));
+            let early = x & 7;
+            let step2 = arr[0]
+                .wrapping_add(arr[2])
+                .wrapping_add(arr[4])
+                .wrapping_add(arr[6]);
+            let mut wrap = u32::MAX - 2;
+            let mut trips = 0u32;
+            for _ in 0..5u32 {
+                wrap = wrap.wrapping_add(1);
+                trips = trips.wrapping_add(wrap & 1);
+            }
+            let want = (sum ^ (early << 4) ^ step2 ^ 7 ^ trips) as u64;
+            assert_eq!(eval_fn(&m, "unroll_shapes", &[x as u64]).0, want);
+        }
+    }
+}
+
+#[test]
 fn rustc_bridge_store_only_and_private_static_entry() {
     let set_val_src = r#"#![no_std]
 pub fn set_val(out: &mut u32, val: u32) {

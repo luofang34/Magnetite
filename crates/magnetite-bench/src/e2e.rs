@@ -232,6 +232,135 @@ pub fn hot_blocks(work: &Path, filter: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// The kinds of instruction a `--mix` table counts.
+const CLASSES: [&str; 11] = [
+    "register move",
+    "constant",
+    "arithmetic",
+    "memory base",
+    "load",
+    "store",
+    "stack",
+    "branch",
+    "jump",
+    "call",
+    "return",
+];
+
+/// The class of the RV32I instruction `word`, which `before` precedes in the code.
+fn class_of(word: u32, before: Option<u32>) -> usize {
+    const SP: u32 = 2;
+    const MEM_BASE: u32 = 27;
+    let field = |shift: u32, bits: u32| (word >> shift) & ((1 << bits) - 1);
+    let (opcode, rd, funct3) = (field(0, 7), field(7, 5), field(12, 3));
+    let (rs1, rs2, imm) = (field(15, 5), field(20, 5), field(20, 12));
+    let index = |name: &str| CLASSES.iter().position(|class| *class == name).unwrap();
+    // The low half of a constant whose high half the instruction before loaded.
+    let completes = before.is_some_and(|b| b & 0x7F == 0x37 && (b >> 7) & 31 == rs1 && rd == rs1);
+    index(match opcode {
+        0x37 | 0x17 => "constant",
+        0x13 if funct3 == 0 && (rs1 == 0 || completes) => "constant",
+        0x13 if funct3 == 0 && rd == SP && rs1 == SP => "stack",
+        0x13 if funct3 == 0 && imm == 0 => "register move",
+        0x33 if funct3 == 0 && word >> 25 == 0 && (rs1 == MEM_BASE || rs2 == MEM_BASE) => {
+            "memory base"
+        }
+        0x03 | 0x23 if rs1 == SP => "stack",
+        0x03 => "load",
+        0x23 => "store",
+        0x63 => "branch",
+        0x6F if rd == 0 => "jump",
+        0x67 if rd == 0 && rs1 == 1 => "return",
+        0x67 if rd == 0 => "jump",
+        0x6F | 0x67 => "call",
+        _ => "arithmetic",
+    })
+}
+
+/// The instructions `image` executes on `args`, by class; `None` if it traps.
+fn mix_of(
+    image: &Image,
+    func: usize,
+    args: &[u64],
+    mem: &[u8],
+) -> Result<Option<Vec<u64>>, String> {
+    let times = match exec::run_by_instruction(image, func, &[IntTy::U32], IntTy::U32, args, mem) {
+        Ok((_, times)) => times,
+        Err(RunError::Trapped) => return Ok(None),
+        Err(RunError::Failed(e)) => return Err(e),
+    };
+    let word_at = |pc: u64| {
+        let at = usize::try_from(pc.checked_sub(image.text_addr)?).ok()?;
+        let bytes = image.text.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().unwrap()))
+    };
+    let mut mix = vec![0u64; CLASSES.len()];
+    for (pc, times) in times {
+        let Some(word) = word_at(pc) else {
+            return Err(format!("the instruction at {pc:#x} is outside the code"));
+        };
+        mix[class_of(word, pc.checked_sub(4).and_then(word_at))] += times;
+    }
+    Ok(Some(mix))
+}
+
+/// What kinds of instruction each probe named like `filter` executes under Magnetite and
+/// under rustc's LLVM backend at `-O3`, over the inputs the probe returns on. The lines of
+/// `*` are the mean over the probes of each kind per hundred instructions of the LLVM
+/// build, so that every probe weighs the same.
+pub fn instruction_mix(work: &Path, filter: &str) -> Result<String, String> {
+    std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
+    let mut per_probe = String::new();
+    let mut mean = vec![(0.0f64, 0.0f64); CLASSES.len()];
+    let mut probes = 0u32;
+    for name in probe_names().into_iter().filter(|n| n.contains(filter)) {
+        let source = std::fs::read_to_string(probes_dir().join(format!("{name}.rs")))
+            .map_err(|e| e.to_string())?;
+        let src = work.join(format!("{name}.rs"));
+        std::fs::write(&src, format!("#![no_std]\n{source}")).map_err(|e| e.to_string())?;
+        let Ok(m) = lower_source(&src, 0, false, work) else {
+            continue;
+        };
+        let mem = vec![0u8; m.mem_size as usize];
+        let ours = magnetite(&m, Target::Rv32i)?.image;
+        let theirs = rustc_llvm_image(&source, &name, "3", work)?;
+        let func = func_index(&m, "probe");
+        let mut mixes = [vec![0u64; CLASSES.len()], vec![0u64; CLASSES.len()]];
+        for x in inputs() {
+            let args = [u64::from(x)];
+            let on = |what: &str, e: String| format!("{name} under {what} on {x}: {e}");
+            let Some(a) = mix_of(&ours, func, &args, &mem).map_err(|e| on("Magnetite", e))? else {
+                continue;
+            };
+            let Some(b) = mix_of(&theirs, 0, &args, &[]).map_err(|e| on("LLVM", e))? else {
+                continue;
+            };
+            for (total, run) in mixes.iter_mut().zip([a, b]) {
+                total.iter_mut().zip(run).for_each(|(t, r)| *t += r);
+            }
+        }
+        let theirs_total: u64 = mixes[1].iter().sum();
+        if theirs_total == 0 {
+            continue;
+        }
+        probes += 1;
+        for (class, label) in CLASSES.iter().enumerate() {
+            let (a, b) = (mixes[0][class], mixes[1][class]);
+            mean[class].0 += 100.0 * a as f64 / theirs_total as f64;
+            mean[class].1 += 100.0 * b as f64 / theirs_total as f64;
+            per_probe.push_str(&format!("{name}\t{label}\t{a}\t{b}\n"));
+        }
+    }
+    let mut out = String::from("probe\tclass\tmagnetite\trustc-llvm-O3\n");
+    let n = f64::from(probes.max(1));
+    for (label, (a, b)) in CLASSES.iter().zip(&mean) {
+        out.push_str(&format!("*\t{label}\t{:.1}\t{:.1}\n", a / n, b / n));
+    }
+    let (a, b) = mean.iter().fold((0.0, 0.0), |t, m| (t.0 + m.0, t.1 + m.1));
+    out.push_str(&format!("*\tall\t{:.1}\t{:.1}\n", a / n, b / n));
+    Ok(out + &per_probe)
+}
+
 /// Where the instructions of each probe named like `filter` go under Magnetite: one line per
 /// `MiniIR v2` function, over the inputs the probe returns on.
 pub fn profile_probes(work: &Path, filter: &str) -> Result<String, String> {
