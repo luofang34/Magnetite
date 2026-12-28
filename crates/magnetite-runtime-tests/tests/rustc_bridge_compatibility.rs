@@ -1773,12 +1773,13 @@ fn rustc_bridge_lowers_mir_assert_to_verified_trap_on_sail_and_rrs() {
         assert_dual_engine_trap(&fx, "shift_with_assert_u32", &[1, 33], &[]);
     }
 
-    // 2. `pure_arith_loops.rs` at opt-level 0 with `-C overflow-checks=on`: compiles cleanly with
-    //    `feature_flags = MINI_IR_V2_FEATURE_TRAP`. Note: `rotl_mix_u64(1, 2, 0)` does NOT trap
-    //    because `(64 - 0) & 63 == 0`.
+    // 2. `pure_arith_loops.rs` at opt-level 0 with `-C overflow-checks=on`: compiles cleanly.
+    //    Its only `Assert`s guard shifts by a constant or by an amount masked below the width,
+    //    which the bridge settles, so no trap is left. Note: `rotl_mix_u64(1, 2, 0)` does NOT
+    //    trap because `(64 - 0) & 63 == 0`.
     {
         let fx = compile_rust_fixture_with_flags("pure_arith_loops.rs", "0", true);
-        assert_eq!(fx.feature_flags, MINI_IR_V2_FEATURE_TRAP);
+        assert_eq!(fx.feature_flags, 0);
         assert_dual_engine_eq(
             &fx,
             "rotl_mix_u64",
@@ -2336,6 +2337,189 @@ fn eval_fn(m: &magnetite_ir_v2::ModuleV2, name: &str, args: &[u64]) -> (u64, Vec
 }
 
 #[test]
+fn rustc_bridge_unroll_and_frame_source_tests() {
+    // Unroll edge cases from Rust source: nested loop back to bb0, counted array fill/sum,
+    // pointer walk, early break, step > 1, zero-trip loop, and wrapping counter.
+    let unroll_src = r#"#![no_std]
+pub fn outer_loop_inner_while(mut a: u32, mut b: u32) -> u32 {
+    loop {
+        while a != b {
+            a = a.wrapping_add(1);
+        }
+        if a != 0 {
+            return a;
+        }
+        a = 0;
+        b = 1;
+    }
+}
+
+pub fn unroll_shapes(x: u32) -> u32 {
+    let mut arr = [0u32; 8];
+    let mut i = 0usize;
+    while i < 8 {
+        arr[i] = x.wrapping_add(i as u32);
+        i += 1;
+    }
+    let mut sum = 0u32;
+    let mut p: *const u32 = arr.as_ptr();
+    let mut k = 0usize;
+    while k < 8 {
+        sum = sum.wrapping_add(unsafe { *p });
+        p = unsafe { p.add(1) };
+        k += 1;
+    }
+    let mut early = 0u32;
+    for j in 0..8u32 {
+        if j == (x & 7) {
+            early = j;
+            break;
+        }
+    }
+    let mut step2 = 0u32;
+    let mut s = 0u32;
+    while s < 8 {
+        step2 = step2.wrapping_add(arr[s as usize]);
+        s += 2;
+    }
+    let mut zero_trip = 7u32;
+    for z in 5..5u32 {
+        zero_trip = z;
+    }
+    let mut wrap = u32::MAX - 2;
+    let mut trips = 0u32;
+    for _ in 0..5u32 {
+        wrap = wrap.wrapping_add(1);
+        trips = trips.wrapping_add(wrap & 1);
+    }
+    sum ^ (early << 4) ^ step2 ^ zero_trip ^ trips
+}
+"#;
+    for opt in ["0", "2"] {
+        let (m, fx) = compile_inline_rust_with_env(unroll_src, opt, &[], &[]).unwrap();
+        assert_eq!(eval_fn(&m, "outer_loop_inner_while", &[5, 5]).0, 5);
+        assert_eq!(eval_fn(&m, "outer_loop_inner_while", &[0, 0]).0, 1);
+        let zeros = vec![0u8; fx.mem_size as usize];
+        assert_dual_engine_eq(&fx, "outer_loop_inner_while", &[5, 5], &zeros, 5, &zeros);
+        for x in [0u32, 3, 7, 19, 100] {
+            let mut arr = [0u32; 8];
+            for i in 0..8 {
+                arr[i] = x.wrapping_add(i as u32);
+            }
+            let sum: u32 = arr.iter().fold(0u32, |a, &b| a.wrapping_add(b));
+            let early = x & 7;
+            let step2 = arr[0]
+                .wrapping_add(arr[2])
+                .wrapping_add(arr[4])
+                .wrapping_add(arr[6]);
+            let mut wrap = u32::MAX - 2;
+            let mut trips = 0u32;
+            for _ in 0..5u32 {
+                wrap = wrap.wrapping_add(1);
+                trips = trips.wrapping_add(wrap & 1);
+            }
+            let want = (sum ^ (early << 4) ^ step2 ^ 7 ^ trips) as u64;
+            assert_eq!(eval_fn(&m, "unroll_shapes", &[x as u64]).0, want);
+        }
+    }
+
+    // Frame soundness from Rust source: raw-pointer indexing into sibling struct fields,
+    // arrays beside scalars, nested arrays, and &mut references across recursion.
+    let frame_src = r#"#![no_std]
+#[repr(C)]
+struct S {
+    a: [u32; 4],
+    b: u32,
+}
+
+#[inline(never)]
+unsafe fn write_next(q: *mut u32) {
+    *q.add(1) = 999;
+}
+
+pub fn raw_index_container_of(i: usize) -> u32 {
+    let mut s = S { a: [1, 2, 3, 4], b: 10 };
+    let p: *mut u32 = &raw mut s.a[i];
+    unsafe { *p.add(4 - i) = 99; }
+    s.b
+}
+
+pub fn raw_index_via_call(i: usize) -> u32 {
+    let mut s = S { a: [1, 2, 3, 4], b: 10 };
+    unsafe {
+        let p: *mut S = &raw mut s;
+        let q: *mut u32 = &raw mut (*p).a[i];
+        write_next(q);
+    }
+    s.b
+}
+
+pub fn raw_index_direct_via_call(i: usize) -> u32 {
+    let mut s = S { a: [1, 2, 3, 4], b: 10 };
+    let q: *mut u32 = &raw mut s.a[i];
+    unsafe { write_next(q); }
+    s.b
+}
+
+pub fn nested_and_scalar_beside(i: usize) -> u32 {
+    let mut rows = [[1u32, 2], [3, 4]];
+    let mut acc = 10u32;
+    rows[i & 1][(i >> 1) & 1] = acc;
+    acc = acc.wrapping_add(rows[0][0]).wrapping_add(rows[1][1]);
+    acc
+}
+
+fn rec_bump(n: u32, out: &mut u32) {
+    if n == 0 {
+        return;
+    }
+    let mut local = n;
+    rec_bump(n - 1, &mut local);
+    *out = out.wrapping_add(local);
+}
+
+pub fn ref_into_recursion(n: u32) -> u32 {
+    let mut total = 0u32;
+    rec_bump(n, &mut total);
+    total
+}
+"#;
+    for opt in ["0", "2"] {
+        let (m, _) = compile_inline_rust_with_env(frame_src, opt, &[], &[]).unwrap();
+        for i in 0..4u64 {
+            assert_eq!(eval_fn(&m, "raw_index_container_of", &[i]).0, 99, "opt={opt} i={i}");
+        }
+        assert_eq!(eval_fn(&m, "raw_index_via_call", &[3]).0, 999, "opt={opt}");
+        assert_eq!(eval_fn(&m, "raw_index_direct_via_call", &[3]).0, 999, "opt={opt}");
+        assert_eq!(eval_fn(&m, "nested_and_scalar_beside", &[0]).0, 24, "opt={opt}");
+        assert_eq!(eval_fn(&m, "nested_and_scalar_beside", &[3]).0, 21, "opt={opt}");
+        assert_eq!(eval_fn(&m, "ref_into_recursion", &[4]).0, 10, "opt={opt}");
+    }
+}
+
+#[test]
+fn rustc_bridge_known_stack_pointer_stays_opaque() {
+    let src = r#"#![no_std]
+pub fn ptr_eq_bug() -> u32 {
+    let mut x: u32 = 1;
+    let p: *mut u32 = &mut x;
+    if (p as usize) == 0x3FC || (p as usize) == 0x3F8 {
+        unsafe { *p = 99; }
+    }
+    x
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(
+        src,
+        "2",
+        &[("MAGNETITE_MEM_SIZE", "0"), ("MAGNETITE_STACK_SIZE", "1024")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(eval_fn(&m, "ptr_eq_bug", &[]).0, 99);
+}
+
+#[test]
 fn rustc_bridge_store_only_and_private_static_entry() {
     let set_val_src = r#"#![no_std]
 pub fn set_val(out: &mut u32, val: u32) {
@@ -2385,6 +2569,28 @@ fn entry(i: usize) -> u32 {
     let (m, _) = compile_inline_rust_with_env(private_static_src, "2", &[], &[]).unwrap();
     assert_eq!(eval_fn(&m, "entry", &[0]).0, 20);
     assert_eq!(eval_fn(&m, "entry", &[1]).0, 30);
+
+    let mixed_static_src = r#"#![no_std]
+static TABLE: [u32; 2] = [10, 20];
+pub fn uses_table(i: usize) -> u32 {
+    TABLE[0].wrapping_add(TABLE[i])
+}
+pub fn table_addr() -> usize {
+    TABLE.as_ptr() as usize
+}
+pub fn raw_only_at_base() -> u32 {
+    unsafe { *(20480 as *const u32) }
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(mixed_static_src, "2", &[], &[]).unwrap();
+    assert_eq!(eval_fn(&m, "uses_table", &[1]).0, 30);
+    let (addr_of_table, _) = eval_fn(&m, "table_addr", &[]);
+    assert_eq!(addr_of_table, 20480, "expected TABLE at stack_top (20480)");
+    assert_eq!(
+        eval_fn(&m, "raw_only_at_base", &[]).0,
+        0,
+        "function that does not reach static data must not fold static data loads"
+    );
 }
 
 #[test]
@@ -2466,6 +2672,12 @@ pub fn scratch_overflow_caller(x: u64) -> u64 {
     let _ = scratch_inner(Src { a: 0x1111_1111, b: 0x2222_2222, c: 0xDEAD_BEEF_CAFE_BABE });
     guard[0]
 }
+
+pub fn distinct_const_locals() -> u32 {
+    let a = [1u32, 2, 3, 4];
+    let b = [1u32, 2, 3, 4];
+    core::ptr::eq(&a, &b) as u32
+}
 "#;
     let (m, _) = compile_inline_rust_with_env(transmute_src, "0", &[], &[]).unwrap();
     assert_eq!(eval_fn(&m, "niche_transmute_none", &[]).0, 2);
@@ -2475,6 +2687,7 @@ pub fn scratch_overflow_caller(x: u64) -> u64 {
         eval_fn(&m, "scratch_overflow_caller", &[0x1234_5678_9ABC_DEF0]).0,
         0x1234_5678_9ABC_DEF0
     );
+    assert_eq!(eval_fn(&m, "distinct_const_locals", &[]).0, 0);
 }
 
 #[test]
@@ -2517,6 +2730,22 @@ pub fn bad_align() -> usize {
     assert!(
         compile_inline_rust_with_env(align_src, "2", &[], &[]).is_err(),
         "align_of_val on &dyn Trait must be rejected"
+    );
+
+    let drop_dyn_src = r#"#![no_std]
+trait T { fn dummy(&self) -> u32; }
+struct D;
+impl Drop for D { fn drop(&mut self) {} }
+impl T for D { fn dummy(&self) -> u32 { 0 } }
+pub fn bad_drop() {
+    let mut d = core::mem::ManuallyDrop::new(D);
+    let p: *mut dyn T = &mut *d;
+    unsafe { core::ptr::drop_in_place(p); }
+}
+"#;
+    assert!(
+        compile_inline_rust_with_env(drop_dyn_src, "2", &[], &[]).is_err(),
+        "drop_in_place::<dyn Trait> must be rejected"
     );
 
     let packed_src = r#"#![no_std]
@@ -2599,3 +2828,4 @@ pub fn call_ext_wrap(a: u32, b: u32) -> u32 {
     assert_eq!(eval_fn(&m, "call_ext_read", &[41]).0, 46);
     assert_eq!(eval_fn(&m, "call_ext_wrap", &[1, 2]).0, 13);
 }
+

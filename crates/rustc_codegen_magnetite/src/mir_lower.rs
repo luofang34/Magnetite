@@ -10,25 +10,32 @@
 //!   aggregate result of at most 64 bits is packed into the one value a `MiniIR v2` function
 //!   returns; a wider one is stored at an address the caller passes (`RetAbi`).
 //! - References and raw pointers, as `IntTy::U32` byte offsets in `MiniIR v2` linear memory
-//!   (followed by the length for a slice or `str`). What they point to is loaded and stored
-//!   at rustc's layout of its type (`*ptr`, `*ptr = v`, fields, `ptr::read`, `ptr::write`,
-//!   `ptr.wrapping_add`/`offset`, `mem::swap`).
+//!   (followed by the length for a slice, a `str` or a struct that ends in one). What they
+//!   point to is loaded and stored at rustc's layout of its type (`*ptr`, `*ptr = v`,
+//!   fields, `ptr::read`, `ptr::write`, `ptr.wrapping_add`/`offset`, `mem::swap`).
 //! - Arrays and slices with constant and checked dynamic indexing, and every local whose
 //!   address is taken: they live in a stack frame at the top of linear memory (`mem`), whose
-//!   overflow traps. A value holding an array is passed and returned by address; copies and
-//!   array fills too long to expand are calls to generated loops (`arith_helpers`).
+//!   overflow traps. A value holding an array is passed and returned by address, whether a
+//!   struct, a tuple or an enum holds it; copies and array fills too long to expand are
+//!   calls to generated loops (`arith_helpers`).
+//! - Unions: one whose single field with bytes is all scalars (`MaybeUninit<u32>`) is that
+//!   field; any other is its bytes in memory, like an array.
+//! - Values with drop glue: a MIR `Drop` is a call of the glue rustc generates for the
+//!   type, on the address of the value.
 //! - Wrapping & standard integer ops: `+`, `-`, `&`, `|`, `^`, `<<`, `>>`, `!`, unary `-`,
 //!   comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`, `cmp`), and `as` casts between scalars.
 //! - Multiplication (`wrapping_mul`, `unchecked_mul`, `*`) and division/remainder (`/`, `%`)
 //!   are lowered to generated `MiniIR v2` helper functions (`arith_helpers`), so they stay inside
-//!   both verified gates.
+//!   both verified gates. By a known factor or divisor of up to 32 bits they are straight-line
+//!   shifts and additions instead (`const_arith`).
 //! - Bit intrinsics as straight-line `MiniIR v2`: rotates, `count_ones`, `leading_zeros`,
 //!   `trailing_zeros`, `swap_bytes`, `reverse_bits`, saturating add/sub, integer `min`/`max`.
 //! - Checked arithmetic (`AddWithOverflow`, `SubWithOverflow`, `MulWithOverflow`) and MIR
 //!   `TerminatorKind::Assert` checks (overflow, divide-by-zero, signed `INT_MIN / -1`,
 //!   shift-count bounds) lower to `TermV2::BrIf` branching to a per-function `TermV2::Trap`
 //!   block, setting `MINI_IR_V2_FEATURE_TRAP` in `ModuleV2::feature_flags` when emitted.
-//!   Modules without any trap keep `feature_flags = 0`.
+//!   Modules without any trap keep `feature_flags = 0`. An overflow check that a function
+//!   of `core` leaves to the crate it is used in is made only with `-C overflow-checks`.
 //! - Panics: a diverging call into `core` (`panic!`, `assert!`, `unreachable!`, `unwrap`
 //!   failures) and MIR `Unreachable` lower to `TermV2::Trap`, as does every block that can only
 //!   lead to one (`plan_blocks`); a `#[panic_handler]` is never run.
@@ -37,13 +44,43 @@
 //!   reachable from them whose MIR is available (generic functions, trait methods,
 //!   `#[inline]` functions of `core`). Arguments beyond the registers' capacity are passed
 //!   in the caller's frame, except to a public function called from outside the module.
+//!   The body of a small function, or of one called once, takes the place of the call
+//!   (`inline`), and a function nothing outside the module can see is dropped once
+//!   nothing calls it.
+//! - A local whose address is taken, an argument passed on the stack: bytes of the frame,
+//!   kept in values afterwards where no address that reaches them leaves the function's
+//!   sight (`frame`). An address indexed into an array of known length reaches that
+//!   array's bytes and no others, the bounds check before it having passed. Values and
+//!   block parameters nothing reads are dropped, and block parameters that every edge
+//!   gives the same value are one (`prune`).
+//! - A loop that constants on the way in count the rounds of, sixteen at most, is written
+//!   out round by round, each with its index a constant (`unroll`): an array it fills is
+//!   then bytes of the frame at known offsets, which `frame` keeps in values.
+//! - A branch the edges into its block settle is a jump, and a value they pin down a
+//!   constant: each block parameter has the range its values lie in, each block the
+//!   comparisons of its parameters that earlier branches made (`known`). An index the
+//!   bound of its loop keeps inside the array is not checked.
+//! - A multiplication or division one operand of which turns out a constant only then is
+//!   done as the lowering does one it sees the constant of (`helper`): the helpers stay
+//!   calls until the passes above have run, and take the place of the calls left after.
+//! - Within a block, an operation made before is not made again, bytes loaded or stored
+//!   before are not loaded again while nothing can have written them, and the constants
+//!   in an address are added last, where the load or store holds them; a value cut or
+//!   shifted out of one that holds it beside others is the value that was put in (`local`).
+//! - A block that one edge leads to is handed what the block before that edge made and it
+//!   would make again, a load while nothing is written between the two (`carry`).
+//! - A branch on a comparison with zero, or on the equality of two values, tests the value
+//!   or the exclusive or of the two instead (`branch`).
 //! - Function pointers and trait objects behind `&` and `&mut`, closures among them: a
 //!   pointer to a function or to a vtable holds a number, and a call through one goes to a
 //!   generated function that calls the function of the module the number names
 //!   (`indirect`). A cast from one trait object to another is not supported.
 //! - String literals, promoted constants and statics that cannot change: they are in linear
 //!   memory above the stack, written at each call of a public function that can reach them
-//!   (`data`).
+//!   (`data`). So is a local in memory that is one constant and that nothing writes. A
+//!   load of them at an address that is one constant is the constant they hold (`known`),
+//!   and a module left with no load at all, in memory the caller did not give it, stores
+//!   nothing (`prune`).
 //! - Any unsupported construct (floats, 128-bit integers, statics that can change, heap
 //!   allocation, unwinding, FFI calls, functions of `core` whose MIR is not shipped, etc.)
 //!   fails compilation cleanly with a descriptive diagnostic rather than silently
@@ -53,6 +90,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::arith_helpers::{unsigned_for, ArithHelpers, ArithKind};
+use crate::const_arith::{self, MulStep};
 use magnetite_ir_v2::{
     validate_v2_module, BinOpV2, BlockV2, CastOp, FunctionV2, InstrV2, IntTy, MemWidth, ModuleV2,
     TermV2, MINI_IR_V2_FEATURE_TRAP, MINI_IR_V2_VERSION,
@@ -67,16 +105,27 @@ use rustc_middle::mir::{
     UnOp, RETURN_PLACE, START_BLOCK,
 };
 use rustc_middle::ty::adjustment::PointerCoercion;
+use rustc_middle::ty::layout::ValidityRequirement;
 use rustc_middle::ty::{
     self, Instance, InstanceKind, IntTy as RustIntTy, Ty, TyCtxt, TyKind, TypeFoldable,
     UintTy as RustUintTy,
 };
 use rustc_target::spec::Arch;
 
+mod branch;
+mod carry;
 mod data;
+mod frame;
+mod helper;
 mod indirect;
+mod inline;
+mod known;
+mod local;
 mod mem;
-mod merge;
+mod prune;
+#[cfg(test)]
+mod random_tests;
+mod unroll;
 use data::StaticData;
 use indirect::{CallShape, Candidate, FnNumbers};
 use mem::{FramePlan, MemAddr};
@@ -149,12 +198,18 @@ fn callee_shape<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<Cal
     })
 }
 
-/// The most shifted copies of a 64-bit factor that stand in for its multiplication by a
-/// known factor: each is two shifts and an addition with carry on a 32-bit target, and past
-/// it the call of the helper is the shorter code by far. A narrower factor is always
-/// multiplied this way, in at most a shift and an addition per two bits of the known one,
-/// which the helper does not match from its second step on.
-const MAX_WIDE_MUL_COPIES: usize = 8;
+/// The most shifts, additions and subtractions that stand in for a 64-bit multiplication
+/// by a known factor: each is three or four instructions on a 32-bit target, and past it
+/// the call of the helper is the shorter code by far. A narrower multiplication by a known
+/// factor is always done this way, in at most a shift and an addition per two bits of the
+/// factor, which the helper does not match from its second step on.
+const MAX_WIDE_MUL_STEPS: u32 = 16;
+
+/// Rounds of settling what is known of the values of a function (`known`).
+const KNOWN_ROUNDS: usize = 4;
+
+/// Times loops are written out and frames kept in values, each making way for the other.
+const UNROLL_ROUNDS: usize = 3;
 
 /// Default size (bytes) of the stack above that memory when `MAGNETITE_STACK_SIZE` is not set.
 const DEFAULT_STACK_SIZE: u32 = 16384;
@@ -263,6 +318,17 @@ impl Shape {
         self.leaves().len() as u32
     }
 
+    /// The bytes the scalars of the shape take, if they are all there is to know of a value
+    /// in memory: none of them a `bool`, which has one bit, or under the tag of an enum.
+    fn plain_bytes(&self) -> Option<u64> {
+        match self {
+            Shape::Scalar(info) if info.is_bool => None,
+            Shape::Scalar(info) => Some(u64::from(info.ir_ty.bit_width() / 8)),
+            Shape::Struct(fields) => fields.iter().map(Shape::plain_bytes).sum(),
+            Shape::Enum { .. } => None,
+        }
+    }
+
     /// The scalar that a chain of single-field wrappers holds. Such a wrapper has that
     /// scalar's memory layout, so transmuting it is a cast of the scalar.
     fn transparent_scalar(&self) -> Option<ScalarInfo> {
@@ -304,32 +370,7 @@ fn lower_shape<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<Shape, String> {
             Ok(Shape::Struct(shapes(&mut tys)?))
         }
         TyKind::Adt(def, args) if def.is_enum() => {
-            let mut discrs: Vec<i64> = Vec::new();
-            for (_, d) in def.discriminants(tcx) {
-                let bits = lower_scalar_ty(tcx, d.ty)?.ir_ty.bit_width();
-                discrs.push(if d.ty.is_signed() {
-                    ((d.val as u64) << (64 - bits)) as i64 >> (64 - bits)
-                } else {
-                    i64::try_from(d.val)
-                        .map_err(|_| format!("discriminant of `{ty:?}` exceeds 63 bits"))?
-                });
-            }
-            let lo = discrs.iter().copied().min().unwrap_or(0);
-            let hi = discrs.iter().copied().max().unwrap_or(0);
-            let tag = if lo >= 0 {
-                [IntTy::U8, IntTy::U16, IntTy::U32]
-                    .into_iter()
-                    .find(|t| hi as u64 <= t.mask())
-                    .unwrap_or(IntTy::U64)
-            } else {
-                [IntTy::I8, IntTy::I16, IntTy::I32]
-                    .into_iter()
-                    .find(|t| {
-                        let half = (t.mask() >> 1) as i64;
-                        -half - 1 <= lo && hi <= half
-                    })
-                    .unwrap_or(IntTy::I64)
-            };
+            let (tag, discrs) = enum_tag(tcx, ty)?;
             let mut variants = Vec::new();
             for (variant, &d) in def.variants().iter().zip(&discrs) {
                 let mut tys = variant
@@ -337,18 +378,42 @@ fn lower_shape<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<Shape, String> {
                     .iter()
                     .map(|f| tcx.normalize_erasing_regions(typing_env, f.ty(tcx, *args)));
                 variants.push(VariantShape {
-                    discr: d as u64 & tag.mask(),
+                    discr: d,
                     fields: shapes(&mut tys)?,
                 });
             }
             Ok(Shape::Enum { tag, variants })
+        }
+        // A union with one field that has bytes is that field, as long as the field's
+        // scalars are all of its bytes: a copy of a union is a copy of whatever they hold.
+        TyKind::Adt(def, args) if def.is_union() => {
+            if def.repr().packed() {
+                return Err(format!("packed type `{ty}` is not supported"));
+            }
+            let mut fields = Vec::new();
+            let mut sized = 0;
+            for field in &def.non_enum_variant().fields {
+                let field_ty = tcx.normalize_erasing_regions(typing_env, field.ty(tcx, *args));
+                let size = mem::layout_of(tcx, field_ty)?.size.bytes();
+                if size == 0 {
+                    fields.push(Shape::Struct(Vec::new()));
+                    continue;
+                }
+                let shape = lower_shape(tcx, field_ty)?;
+                sized += 1;
+                if sized > 1 || shape.plain_bytes() != Some(size) {
+                    return Err(unsupported_ty(ty));
+                }
+                fields.push(shape);
+            }
+            Ok(Shape::Struct(fields))
         }
         // A pattern type restricts the values of its base type, not its representation.
         TyKind::Pat(base, _) => lower_shape(tcx, *base),
         // A pointer to a slice or a `str`: the address of its first element, then its
         // length. A pointer to a trait object: the address of the value, then that of its
         // vtable.
-        TyKind::RawPtr(elem_ty, _) | TyKind::Ref(_, elem_ty, _) if has_metadata(*elem_ty) => {
+        TyKind::RawPtr(elem_ty, _) | TyKind::Ref(_, elem_ty, _) if has_metadata(tcx, *elem_ty) => {
             let word = Shape::Scalar(int_scalar_info(IntTy::U32));
             Ok(Shape::Struct(vec![word.clone(), word]))
         }
@@ -356,10 +421,47 @@ fn lower_shape<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<Shape, String> {
     }
 }
 
-/// Whether a pointer to a `ty` is two words: the address, then a length or a vtable.
-fn has_metadata(ty: Ty<'_>) -> bool {
+/// The type that holds the discriminant of enum `ty` in SSA values, and the discriminant of
+/// each of its variants in that type.
+fn enum_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Result<(IntTy, Vec<u64>), String> {
+    let Some(def) = ty.ty_adt_def().filter(|def| def.is_enum()) else {
+        return Err(format!("discriminant of `{ty}`, which is not an enum"));
+    };
+    let mut discrs: Vec<i64> = Vec::new();
+    for (_, d) in def.discriminants(tcx) {
+        let bits = lower_scalar_ty(tcx, d.ty)?.ir_ty.bit_width();
+        discrs.push(if d.ty.is_signed() {
+            ((d.val as u64) << (64 - bits)) as i64 >> (64 - bits)
+        } else {
+            i64::try_from(d.val).map_err(|_| format!("discriminant of `{ty:?}` exceeds 63 bits"))?
+        });
+    }
+    let lo = discrs.iter().copied().min().unwrap_or(0);
+    let hi = discrs.iter().copied().max().unwrap_or(0);
+    let tag = if lo >= 0 {
+        [IntTy::U8, IntTy::U16, IntTy::U32]
+            .into_iter()
+            .find(|t| hi as u64 <= t.mask())
+            .unwrap_or(IntTy::U64)
+    } else {
+        [IntTy::I8, IntTy::I16, IntTy::I32]
+            .into_iter()
+            .find(|t| {
+                let half = (t.mask() >> 1) as i64;
+                -half - 1 <= lo && hi <= half
+            })
+            .unwrap_or(IntTy::I64)
+    };
+    let discrs = discrs.into_iter().map(|d| d as u64 & tag.mask()).collect();
+    Ok((tag, discrs))
+}
+
+/// Whether a pointer to a `ty` is two words: the address, then the length or the vtable of
+/// what `ty` ends in.
+fn has_metadata<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let tail = tcx.struct_tail_for_codegen(ty, ty::TypingEnv::fully_monomorphized());
     matches!(
-        ty.kind(),
+        tail.kind(),
         TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..)
     )
 }
@@ -531,7 +633,7 @@ struct LoweredFn {
     /// Whether it holds the address of static data.
     uses_data: bool,
     uses_linear_mem: bool,
-    uses_trap: bool,
+    stack: frame::StackInfo,
 }
 fn is_compilable_fn<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> bool {
     let def_id = local_def_id.to_def_id();
@@ -784,11 +886,11 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         lowered.push(Some(lowered_fn));
     }
     let (mut helper_functions, helper_names, helper_params, helper_rets) = helpers.finish();
-    let helpers_trap = helper_functions
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .any(|b| matches!(b.term, TermV2::Trap));
     let data = module_ctx.data.into_inner();
+    let public: HashSet<String> = (0..own_fns)
+        .filter(|idx| is_entry(*idx))
+        .map(|idx| fns[idx].0.clone())
+        .collect();
 
     // Which functions reach static data, through the calls they make.
     let callees_of = |f: &LoweredFn| -> Vec<usize> {
@@ -820,8 +922,6 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     // the bodies of the public functions that call it first.
     let data_init = (!data.is_empty()).then(|| (fns.len() + helper_functions.len()) as u32);
     let mut moved: Vec<(String, LoweredFn)> = Vec::new();
-    // Each wrapper made here, and the body it calls.
-    let mut wrappers: Vec<(usize, usize)> = Vec::new();
     for idx in 0..own_fns {
         let (inner, stack) = match wrapped[idx] {
             Some(inner) => (inner as usize, Some(stack_top)),
@@ -845,7 +945,6 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
                 let wrapper = entry_wrapper(&fns[idx].0, body_idx as u32, &body, None, data_init);
                 moved.push((name, body));
                 lowered[idx] = Some(wrapper);
-                wrappers.push((idx, body_idx));
                 continue;
             }
             None => continue,
@@ -859,28 +958,54 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
             ));
         }
         let init = data_init.filter(|_| reaches_data[inner]);
-        lowered[idx] = Some(entry_wrapper(&fns[idx].0, inner as u32, inner_fn, stack, init));
-        wrappers.push((idx, inner));
+        lowered[idx] = Some(entry_wrapper(
+            &fns[idx].0,
+            inner as u32,
+            inner_fn,
+            stack,
+            init,
+        ));
     }
 
     let mut functions = Vec::with_capacity(fns.len());
     let mut func_names = Vec::with_capacity(fns.len());
     let mut func_param_types = Vec::with_capacity(fns.len());
     let mut func_ret_types = Vec::with_capacity(fns.len());
+    let mut can_read_data: Vec<bool> = Vec::with_capacity(fns.len());
     let mut uses_linear_mem = !data.is_empty();
-    let mut uses_trap = false;
     let named = fns.iter().map(|(name, _, _)| name.clone());
+    let mut stack: Vec<frame::StackInfo> = Vec::with_capacity(fns.len());
     let mut push = |name: String, lowered_fn: LoweredFn| {
         uses_linear_mem |= lowered_fn.uses_linear_mem;
-        uses_trap |= lowered_fn.uses_trap;
         functions.push(lowered_fn.func);
+        stack.push(lowered_fn.stack);
         func_names.push(name);
         func_param_types.push(lowered_fn.param_tys);
         func_ret_types.push(lowered_fn.ret_ty);
     };
-    for (lowered_fn, name) in lowered.into_iter().zip(named) {
+    for (idx, (lowered_fn, name)) in lowered.into_iter().zip(named).enumerate() {
+        let origin = wrapped
+            .get(idx)
+            .copied()
+            .flatten()
+            .map_or(idx, |inner| inner as usize);
+        can_read_data.push(reaches_data[origin]);
         push(name, lowered_fn.expect("every function lowered"));
     }
+    // Of the generated functions, those that call through a pointer take the stack
+    // pointer first, for the function they call.
+    let passes_sp = |name: &String| {
+        let kind = name.strip_prefix("magnetite.internal.");
+        kind.is_some_and(|kind| kind.starts_with("call.") || kind.starts_with("method."))
+    };
+    for (helper, name) in helper_functions.iter().zip(&helper_names) {
+        let root = passes_sp(name).then(|| helper.blocks[0].params[0]);
+        stack.push(frame::StackInfo {
+            root,
+            ..Default::default()
+        });
+    }
+    can_read_data.extend(std::iter::repeat_n(false, helper_functions.len()));
     functions.extend(helper_functions);
     func_names.extend(helper_names);
     func_param_types.extend(helper_params);
@@ -891,24 +1016,135 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         func_param_types.push(Vec::new());
         func_ret_types.push(init.ret_ty);
         functions.push(init);
+        stack.push(frame::StackInfo::default());
+        can_read_data.push(false);
     }
     for (name, body) in moved {
-        uses_trap |= body.uses_trap;
         functions.push(body.func);
+        stack.push(body.stack);
         func_names.push(name);
         func_param_types.push(body.param_tys);
         func_ret_types.push(body.ret_ty);
+        can_read_data.push(true);
     }
 
-    merge::fold_wrappers(
-        &wrappers,
-        &mut functions,
-        &mut func_names,
-        &mut func_param_types,
-        &mut func_ret_types,
-    );
+    // A function seen from outside the module stays, whatever becomes of the calls of it.
+    let kept_of = |names: &[String]| {
+        let mut kept: Vec<bool> = names.iter().map(|name| public.contains(name)).collect();
+        if !kept.contains(&true) {
+            kept[0] = true;
+        }
+        kept
+    };
+    let helpers_of = |names: &[String]| -> Vec<Option<helper::Helper>> {
+        let named = |name: &String| crate::arith_helpers::named(name.as_bytes());
+        names.iter().map(named).collect()
+    };
+    let no_data = StaticData::new(0);
+    // The arithmetic helpers stay calls until the constants that reach them are known: a
+    // call one settles is then no call (`helper`), and the others take the body in after.
+    for helpers_too in [false, true] {
+        let helpers = helpers_of(&func_names);
+        let may: Vec<bool> = helpers.iter().map(|h| h.is_some() == helpers_too).collect();
+        let kept = kept_of(&func_names);
+        let policy = inline::Policy::Sized;
+        let dropped = inline::inline_calls(&mut functions, &mut stack, &kept, &may, policy);
+        inline::drop_functions(
+            &dropped,
+            &mut functions,
+            &mut stack,
+            &mut func_names,
+            &mut func_param_types,
+            &mut func_ret_types,
+        );
+        let mut gone = dropped.iter();
+        can_read_data.retain(|_| !*gone.next().unwrap());
+        if !helpers_too {
+            // What counts a loop's rounds may be in the frame until the frame pass has it
+            // in a value, and an array stays in the frame until the loop over it is
+            // written out.
+            for _ in 0..UNROLL_ROUNDS {
+                let mut written = false;
+                let helpers = helpers_of(&func_names);
+                for ((f, info), &reads_data) in
+                    functions.iter_mut().zip(&mut stack).zip(&can_read_data)
+                {
+                    let fn_data = if reads_data { &data } else { &no_data };
+                    // A loop is written out where one way leads into it: the branches
+                    // before it that can only go one way go first.
+                    let sps: Vec<u32> = info.root.iter().chain(&info.taken).copied().collect();
+                    prune::drop_unread_with_stack(f, info);
+                    for _ in 0..KNOWN_ROUNDS {
+                        if !known::settle(f, &helpers, &sps, fn_data) {
+                            break;
+                        }
+                        prune::drop_unread_with_stack(f, info);
+                        inline::join_blocks(f, info);
+                    }
+                    written |= unroll::write_out_loops(f, info);
+                }
+                frame::keep_frames_in_values(&mut functions, &stack);
+                if !written {
+                    break;
+                }
+            }
+        }
+        let helpers = helpers_of(&func_names);
+        for (f, &reads_data) in functions.iter_mut().zip(&can_read_data) {
+            let fn_data = if reads_data { &data } else { &no_data };
+            prune::drop_unread(f);
+            // A branch that went leaves less to know against in the blocks after it.
+            for _ in 0..KNOWN_ROUNDS {
+                if !known::settle(f, &helpers, &[], fn_data) {
+                    break;
+                }
+                prune::drop_unread(f);
+                inline::join_blocks(f, &mut frame::StackInfo::default());
+            }
+            // `frame` knows the sum that indexes an array as the lowering wrote it, and
+            // `local` moves constants out from under one: no `frame` comes after this.
+            local::share(f);
+            prune::drop_unread(f);
+        }
+    }
+    for f in &mut functions {
+        if carry::hand_on(f) {
+            prune::drop_unread(f);
+        }
+        // A condition the last round stopped testing may have been all that read another.
+        while branch::test_values(f) {
+            prune::drop_unread(f);
+        }
+    }
+    let traps = |f: &FunctionV2| f.blocks.iter().any(|b| matches!(b.term, TermV2::Trap));
+    let uses_trap = functions.iter().any(traps);
 
-    let mem_size = if !data.is_empty() {
+    let any_entry_returns_ptr = (0..own_fns).filter(|&idx| is_entry(idx)).any(|idx| {
+        let instance = fns[idx].2;
+        let ret_ty = mono_in(
+            tcx,
+            instance,
+            tcx.instance_mir(instance.def).local_decls[RETURN_PLACE].ty,
+        );
+        ty_contains_ptr(tcx, ret_ty)
+    });
+
+    // Memory the caller gave may be read by the caller, and a returned pointer may expose
+    // static data outside the module.
+    if caller_mem.is_none() && !data.is_empty() && !any_entry_returns_ptr {
+        prune::drop_stores_never_loaded(&mut functions, (data.base(), data.end()));
+    }
+
+    // A module whose code reads and writes no memory is given none, and its functions then
+    // neither take nor keep the memory's base.
+    let accesses = |i: &InstrV2| matches!(i, InstrV2::Load { .. } | InstrV2::Store { .. });
+    let touches_mem = functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .any(|b| b.instrs.iter().any(accesses));
+    let mem_size = if !touches_mem && caller_mem.is_none() {
+        0
+    } else if !data.is_empty() {
         data.end()
     } else if uses_stack {
         stack_top
@@ -920,7 +1156,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         0
     };
 
-    let feature_flags = if uses_trap || helpers_trap {
+    let feature_flags = if uses_trap {
         MINI_IR_V2_FEATURE_TRAP
     } else {
         0
@@ -973,6 +1209,7 @@ fn entry_wrapper(
         });
     }
     let mut args = Vec::new();
+    let mut stack = frame::StackInfo::default();
     if let Some(top) = stack_top {
         let dst = value(IntTy::U32);
         instrs.push(InstrV2::Const {
@@ -981,6 +1218,7 @@ fn entry_wrapper(
             val: u64::from(top),
         });
         args.push(dst);
+        stack.root = Some(dst);
     }
     args.extend(0..n);
     let result = value(inner_fn.ret_ty);
@@ -1007,7 +1245,7 @@ fn entry_wrapper(
         stack_args: 0,
         uses_data: false,
         uses_linear_mem: true,
-        uses_trap: false,
+        stack,
     }
 }
 
@@ -1082,10 +1320,10 @@ fn classify_callee<'tcx>(
             let Some(intrinsic) = tcx.intrinsic(intrinsic_id) else {
                 return Err(format!("unsupported intrinsic `{path}`"));
             };
-            let ty::Intrinsic::Rustc(name) = intrinsic.name else {
+            let ty::Intrinsic::Rustc(symbol) = intrinsic.name else {
                 return Err(format!("unsupported intrinsic `{path}`"));
             };
-            let name = name.as_str();
+            let name = symbol.as_str();
             if name == "const_eval_select" {
                 // `const_eval_select(args, at_compile_time, at_run_time)` is a call of the
                 // run-time function. Both function items are zero-sized, so the scalars of
@@ -1097,6 +1335,15 @@ fn classify_callee<'tcx>(
                 return match Instance::try_resolve(tcx, typing_env, rt_id, rt_args) {
                     Ok(Some(rt)) => Ok(Callee::Function(rt)),
                     _ => Err(unresolvable()),
+                };
+            }
+            if let Some(required) = ValidityRequirement::from_rustc_intrinsic(symbol) {
+                // A check of the type alone: nothing where it holds, a panic where not.
+                let ty = typing_env.as_query_input(instance.args.type_at(0));
+                return match tcx.check_validity_requirement((required, ty)) {
+                    Ok(true) => Ok(Callee::Intrinsic("assume".to_string())),
+                    Ok(false) => Ok(Callee::Panic),
+                    Err(_) => Err(format!("unsupported intrinsic `{name}`")),
                 };
             }
             if INLINE_INTRINSICS.contains(&name) {
@@ -1143,6 +1390,36 @@ enum RecognizedIntrinsic {
     PtrWrite,
     PtrWrappingAdd,
     PtrWrappingSub,
+}
+
+fn ty_contains_ptr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    fn visit<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, seen: &mut HashSet<Ty<'tcx>>) -> bool {
+        if !seen.insert(ty) {
+            return false;
+        }
+        let typing_env = ty::TypingEnv::fully_monomorphized();
+        match *ty.kind() {
+            TyKind::RawPtr(..) | TyKind::Ref(..) => true,
+            TyKind::Array(elem, _) | TyKind::Slice(elem) | TyKind::Pat(elem, _) => {
+                visit(tcx, elem, seen)
+            }
+            TyKind::Tuple(fields) => fields.iter().any(|f| visit(tcx, f, seen)),
+            TyKind::Closure(_, args) => args
+                .as_closure()
+                .upvar_tys()
+                .iter()
+                .any(|f| visit(tcx, f, seen)),
+            TyKind::Adt(def, args) => def.all_fields().any(|f| {
+                visit(
+                    tcx,
+                    tcx.normalize_erasing_regions(typing_env, f.ty(tcx, args)),
+                    seen,
+                )
+            }),
+            _ => false,
+        }
+    }
+    visit(tcx, ty, &mut HashSet::new())
 }
 
 fn recognize_core_call<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Option<RecognizedIntrinsic> {
@@ -1394,7 +1671,8 @@ struct FnLowerCtx<'a, 'tcx> {
     trap_block_idx: Option<u32>,
     uses_data: bool,
     uses_linear_mem: bool,
-    uses_trap: bool,
+    /// The sums that index an array of known length.
+    indexed: Vec<frame::Indexed>,
 }
 
 impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
@@ -1512,7 +1790,15 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         self.emit_cast(instrs, result, unsigned_for(op_ty), op_ty, false)
     }
 
-    /// `val * factor` as shifted copies of `val` added and subtracted, where few are needed.
+    /// `val << by`, which is zero from the width of `ty` on.
+    fn emit_shl_const(&mut self, instrs: &mut Vec<InstrV2>, ty: IntTy, val: u32, by: u32) -> u32 {
+        if by >= ty.bit_width() {
+            return self.emit_const(instrs, ty, 0);
+        }
+        self.emit_binary_const(instrs, BinOpV2::Shl, ty, val, u64::from(by))
+    }
+
+    /// `val * factor` as shifts, additions and subtractions, where few are needed.
     fn emit_mul_const(
         &mut self,
         op_ty: IntTy,
@@ -1521,46 +1807,74 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         instrs: &mut Vec<InstrV2>,
     ) -> Option<u32> {
         let ty = unsigned_for(op_ty);
-        let bits = u64::from(ty.bit_width());
-        // Signed binary digits, lowest first: a run of ones is the copy above it less the
-        // copy at its foot. What is carried past the width is a multiple of `2^width`.
-        let mut copies: Vec<(u64, bool)> = Vec::new();
-        let mut rest = u128::from(factor & ty.mask());
-        for shift in 0..bits {
-            if rest & 1 == 1 {
-                let subtracted = rest & 3 == 3;
-                copies.push((shift, subtracted));
-                rest = if subtracted { rest + 1 } else { rest - 1 };
-            }
-            rest >>= 1;
+        let factor = factor & ty.mask();
+        if factor == 0 {
+            return Some(self.emit_const(instrs, op_ty, 0));
         }
-        if ty.is_64() && copies.len() > MAX_WIDE_MUL_COPIES {
+        let steps = const_arith::mul_chain(factor, ty.bit_width());
+        if ty.is_64() && const_arith::mul_cost(&steps) > MAX_WIDE_MUL_STEPS {
             return None;
         }
-        // An added copy first, so that only a factor without one starts from zero.
-        copies.sort_by_key(|&(_, subtracted)| subtracted);
         let val = self.emit_cast(instrs, val, op_ty, ty, false);
-        let mut sum = None;
-        for (shift, subtracted) in copies {
-            let copy = match shift {
-                0 => val,
-                _ => self.emit_binary_const(instrs, BinOpV2::Shl, ty, val, shift),
-            };
-            sum = Some(match (sum, subtracted) {
-                (None, false) => copy,
-                (None, true) => {
-                    let zero = self.emit_const(instrs, ty, 0);
-                    self.emit_binary(instrs, BinOpV2::Sub, ty, zero, copy)
+        let mut product = val;
+        for step in steps {
+            product = match step {
+                MulStep::Shl(k) => self.emit_shl_const(instrs, ty, product, k),
+                MulStep::AddX => self.emit_binary(instrs, BinOpV2::Add, ty, product, val),
+                MulStep::SubX => self.emit_binary(instrs, BinOpV2::Sub, ty, product, val),
+                MulStep::AddShl(k) => {
+                    let shifted = self.emit_shl_const(instrs, ty, product, k);
+                    self.emit_binary(instrs, BinOpV2::Add, ty, product, shifted)
                 }
-                (Some(sum), false) => self.emit_binary(instrs, BinOpV2::Add, ty, sum, copy),
-                (Some(sum), true) => self.emit_binary(instrs, BinOpV2::Sub, ty, sum, copy),
-            });
+                MulStep::ShlSub(k) => {
+                    let shifted = self.emit_shl_const(instrs, ty, product, k);
+                    self.emit_binary(instrs, BinOpV2::Sub, ty, shifted, product)
+                }
+                MulStep::XSub => self.emit_binary(instrs, BinOpV2::Sub, ty, val, product),
+                MulStep::Neg => {
+                    let zero = self.emit_const(instrs, ty, 0);
+                    self.emit_binary(instrs, BinOpV2::Sub, ty, zero, product)
+                }
+            };
         }
-        let product = match sum {
-            Some(product) => product,
-            None => self.emit_const(instrs, ty, 0),
-        };
         Some(self.emit_cast(instrs, product, ty, op_ty, false))
+    }
+
+    /// `lhs / divisor` or `lhs % divisor` of the unsigned `ty` without a division, where
+    /// `const_arith` has a program for it.
+    fn emit_div_rem_const(
+        &mut self,
+        remainder: bool,
+        ty: IntTy,
+        lhs: u32,
+        divisor: u64,
+        instrs: &mut Vec<InstrV2>,
+    ) -> Option<u32> {
+        if ty.is_64() || divisor == 0 {
+            return None;
+        }
+        let program = const_arith::div_program(divisor as u32, ty.bit_width(), remainder)?;
+        let word = IntTy::U32;
+        let mut values = vec![self.emit_cast(instrs, lhs, ty, word, false)];
+        for op in &program.ops {
+            use const_arith::Op;
+            let mut binary = |this: &mut Self, op, a: usize, b: usize| {
+                this.emit_binary(instrs, op, word, values[a], values[b])
+            };
+            let value = match *op {
+                Op::Add(a, b) => binary(self, BinOpV2::Add, a, b),
+                Op::Sub(a, b) => binary(self, BinOpV2::Sub, a, b),
+                Op::And(a, b) => binary(self, BinOpV2::And, a, b),
+                Op::GeU(a, b) => binary(self, BinOpV2::GeU, a, b),
+                Op::Const(c) => self.emit_const(instrs, word, u64::from(c)),
+                Op::Shl(a, k) => self.emit_shl_const(instrs, word, values[a], k),
+                Op::Shr(a, k) => {
+                    self.emit_binary_const(instrs, BinOpV2::ShrU, word, values[a], u64::from(k))
+                }
+            };
+            values.push(value);
+        }
+        Some(self.emit_cast(instrs, values[program.result], word, ty, false))
     }
 
     /// `lhs / 2^shift` or `lhs % 2^shift`, for a `2^shift` that `op_ty` holds as a positive
@@ -1621,12 +1935,42 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         } else {
             ArithKind::UDiv
         };
+        let known = self.consts[rhs as usize];
         if !op_ty.is_signed() {
-            return self.emit_unsigned_arith(kind, op_ty, lhs, rhs, instrs);
+            let inline =
+                known.and_then(|d| self.emit_div_rem_const(remainder, op_ty, lhs, d, instrs));
+            return match inline {
+                Some(result) => result,
+                None => self.emit_unsigned_arith(kind, op_ty, lhs, rhs, instrs),
+            };
         }
         // `neg_x` is either zero or all-one bits at `op_ty`.
         let top_shift = self.emit_const(instrs, op_ty, op_ty.bit_width() as u64 - 1);
         let neg_lhs = self.emit_binary(instrs, BinOpV2::ShrS, op_ty, lhs, top_shift);
+        if let Some(divisor) = known.filter(|_| !op_ty.is_64()) {
+            // The same on magnitudes, with the sign put back: the quotient is negative
+            // where the signs differ, and the remainder where the dividend is.
+            let unsigned_ty = unsigned_for(op_ty);
+            let negative = divisor >> (op_ty.bit_width() - 1) != 0;
+            let magnitude = match negative {
+                true => divisor.wrapping_neg() & op_ty.mask(),
+                false => divisor,
+            };
+            let abs_lhs = self.emit_binary(instrs, BinOpV2::Xor, op_ty, lhs, neg_lhs);
+            let abs_lhs = self.emit_binary(instrs, BinOpV2::Sub, op_ty, abs_lhs, neg_lhs);
+            let abs_lhs = self.emit_cast(instrs, abs_lhs, op_ty, unsigned_ty, false);
+            let inline =
+                self.emit_div_rem_const(remainder, unsigned_ty, abs_lhs, magnitude, instrs);
+            if let Some(result) = inline {
+                let result = self.emit_cast(instrs, result, unsigned_ty, op_ty, false);
+                let mask = match negative && !remainder {
+                    true => self.emit_binary_const(instrs, BinOpV2::Xor, op_ty, neg_lhs, u64::MAX),
+                    false => neg_lhs,
+                };
+                let flipped = self.emit_binary(instrs, BinOpV2::Xor, op_ty, result, mask);
+                return self.emit_binary(instrs, BinOpV2::Sub, op_ty, flipped, mask);
+            }
+        }
         let neg_rhs = self.emit_binary(instrs, BinOpV2::ShrS, op_ty, rhs, top_shift);
         // `abs(x) = (x ^ neg_x) - neg_x`, including `INT_MIN`.
         let abs_lhs = self.emit_binary(instrs, BinOpV2::Xor, op_ty, lhs, neg_lhs);
@@ -1814,6 +2158,12 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 .ok_or_else(unreadable)?;
             out.push((self.emit_const(instrs, info.ir_ty, bits as u64), *info));
             return Ok(());
+        }
+        if ty.is_union() {
+            // Whatever the bytes are, the scalars are where the layout puts them.
+            let size = mem::layout_of(self.tcx, ty)?.size;
+            let bytes = self.value_bytes(val, size).ok_or_else(unreadable)?;
+            return self.leaves_from_bytes(ty, &bytes, instrs, out);
         }
         let parts = self
             .tcx
@@ -2007,6 +2357,150 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
         }
     }
 
+    /// `lhs * rhs` at `op_ty`, and whether the whole product does not fit it.
+    fn emit_mul_overflow(
+        &mut self,
+        op_ty: IntTy,
+        lhs: u32,
+        rhs: u32,
+        instrs: &mut Vec<InstrV2>,
+    ) -> (u32, u32) {
+        let signed = op_ty.is_signed();
+        let bits = op_ty.bit_width();
+        let known = [(lhs, rhs), (rhs, lhs)]
+            .into_iter()
+            .find_map(|(val, factor)| Some((val, self.consts[factor as usize]?)));
+        if let Some((val, factor)) = known {
+            // The product by a known factor fits for a range of the other one.
+            let res = self.emit_mul(op_ty, lhs, rhs, instrs);
+            let (least, most) = const_arith::fitting_factors(bits, signed, factor);
+            let (below, above) = match signed {
+                true => (BinOpV2::LtS, BinOpV2::GtS),
+                false => (BinOpV2::LtU, BinOpV2::GtU),
+            };
+            let below = self.emit_binary_const(instrs, below, op_ty, val, least);
+            let above = self.emit_binary_const(instrs, above, op_ty, val, most);
+            return (
+                res,
+                self.emit_binary(instrs, BinOpV2::Or, IntTy::U32, below, above),
+            );
+        }
+        // Twice the width holds the whole product, which fits the width where narrowing
+        // it and widening it again gives it back.
+        let wide_ty = match (bits, signed) {
+            (8 | 16, false) => Some(IntTy::U32),
+            (8 | 16, true) => Some(IntTy::I32),
+            _ => None,
+        };
+        if let Some(wide_ty) = wide_ty {
+            let product = match signed {
+                true => {
+                    // The helper takes a step per bit of the smaller factor as an unsigned
+                    // value, and a negative one is none: the magnitudes are multiplied.
+                    let mut magnitude = |this: &mut Self, val: u32| {
+                        let val = this.emit_cast(instrs, val, op_ty, wide_ty, true);
+                        let sign = this.emit_binary_const(instrs, BinOpV2::ShrS, wide_ty, val, 31);
+                        let flipped = this.emit_binary(instrs, BinOpV2::Xor, wide_ty, val, sign);
+                        (
+                            this.emit_binary(instrs, BinOpV2::Sub, wide_ty, flipped, sign),
+                            sign,
+                        )
+                    };
+                    let ((lhs, lhs_sign), (rhs, rhs_sign)) =
+                        (magnitude(self, lhs), magnitude(self, rhs));
+                    let product = self.emit_mul(wide_ty, lhs, rhs, instrs);
+                    let sign = self.emit_binary(instrs, BinOpV2::Xor, wide_ty, lhs_sign, rhs_sign);
+                    let flipped = self.emit_binary(instrs, BinOpV2::Xor, wide_ty, product, sign);
+                    self.emit_binary(instrs, BinOpV2::Sub, wide_ty, flipped, sign)
+                }
+                false => {
+                    let lhs = self.emit_cast(instrs, lhs, op_ty, wide_ty, false);
+                    let rhs = self.emit_cast(instrs, rhs, op_ty, wide_ty, false);
+                    self.emit_mul(wide_ty, lhs, rhs, instrs)
+                }
+            };
+            let res = self.emit_cast(instrs, product, wide_ty, op_ty, false);
+            let back = self.emit_cast(instrs, res, op_ty, wide_ty, signed);
+            let ovf = self.emit_binary(instrs, BinOpV2::Ne, wide_ty, product, back);
+            return (res, ovf);
+        }
+        if bits == 32 {
+            return self.emit_mul_overflow_32(op_ty, lhs, rhs, instrs);
+        }
+        // The product divided by one factor is the other, unless it wrapped.
+        let res = self.emit_mul(op_ty, lhs, rhs, instrs);
+        let zero = self.emit_const(instrs, op_ty, 0);
+        let a_is_zero = self.emit_binary(instrs, BinOpV2::Eq, op_ty, lhs, zero);
+        let a_is_nz = self.emit_binary(instrs, BinOpV2::Ne, op_ty, lhs, zero);
+        let a_is_zero_ty = self.emit_cast(instrs, a_is_zero, IntTy::U32, op_ty, false);
+        let safe_a = self.emit_binary(instrs, BinOpV2::Or, op_ty, lhs, a_is_zero_ty);
+        let q = self.emit_div_rem(false, op_ty, res, safe_a, instrs);
+        let q_ne_b = self.emit_binary(instrs, BinOpV2::Ne, op_ty, q, rhs);
+        let div_ovf = self.emit_binary(instrs, BinOpV2::And, IntTy::U32, a_is_nz, q_ne_b);
+        if !signed {
+            return (res, div_ovf);
+        }
+        let neg_one = self.emit_const(instrs, op_ty, op_ty.mask());
+        let int_min = self.emit_const(instrs, op_ty, op_ty.sign_bit());
+        let a_is_neg1 = self.emit_binary(instrs, BinOpV2::Eq, op_ty, lhs, neg_one);
+        let b_is_min = self.emit_binary(instrs, BinOpV2::Eq, op_ty, rhs, int_min);
+        let neg1_min = self.emit_binary(instrs, BinOpV2::And, IntTy::U32, a_is_neg1, b_is_min);
+        (
+            res,
+            self.emit_binary(instrs, BinOpV2::Or, IntTy::U32, neg1_min, div_ovf),
+        )
+    }
+
+    /// `emit_mul_overflow` of 32-bit factors neither of which is known, by the helper that
+    /// follows the product past 32 bits.
+    fn emit_mul_overflow_32(
+        &mut self,
+        op_ty: IntTy,
+        lhs: u32,
+        rhs: u32,
+        instrs: &mut Vec<InstrV2>,
+    ) -> (u32, u32) {
+        let word = IntTy::U32;
+        // A signed product is that of the magnitudes, with the sign put back.
+        let mut magnitude = |this: &mut Self, val: u32| {
+            if !op_ty.is_signed() {
+                return (val, None);
+            }
+            let sign = this.emit_binary_const(instrs, BinOpV2::ShrS, op_ty, val, 31);
+            let flipped = this.emit_binary(instrs, BinOpV2::Xor, op_ty, val, sign);
+            let abs = this.emit_binary(instrs, BinOpV2::Sub, op_ty, flipped, sign);
+            (this.emit_cast(instrs, abs, op_ty, word, false), Some(sign))
+        };
+        let ((lhs, lhs_sign), (rhs, rhs_sign)) = (magnitude(self, lhs), magnitude(self, rhs));
+        let callee = self.helpers.get_or_insert(ArithKind::MulOverflow, 32);
+        let packed = self.alloc_val(IntTy::U64);
+        instrs.push(InstrV2::Call {
+            dst: packed,
+            callee,
+            args: vec![lhs, rhs],
+        });
+        let product = self.emit_cast(instrs, packed, IntTy::U64, word, false);
+        let high = self.emit_binary_const(instrs, BinOpV2::ShrU, IntTy::U64, packed, 32);
+        let past = self.emit_cast(instrs, high, IntTy::U64, word, false);
+        let (Some(lhs_sign), Some(rhs_sign)) = (lhs_sign, rhs_sign) else {
+            return (product, past);
+        };
+        let sign = self.emit_binary(instrs, BinOpV2::Xor, op_ty, lhs_sign, rhs_sign);
+        // The least value has a magnitude one above that of the greatest.
+        let negative = self.emit_cast(instrs, sign, op_ty, word, false);
+        let negative = self.emit_binary_const(instrs, BinOpV2::And, word, negative, 1);
+        let limit = self.emit_const(instrs, word, op_ty.sign_bit() - 1);
+        let limit = self.emit_binary(instrs, BinOpV2::Add, word, limit, negative);
+        let above = self.emit_binary(instrs, BinOpV2::GtU, word, product, limit);
+        let ovf = self.emit_binary(instrs, BinOpV2::Or, word, past, above);
+        let product = self.emit_cast(instrs, product, word, op_ty, false);
+        let flipped = self.emit_binary(instrs, BinOpV2::Xor, op_ty, product, sign);
+        (
+            self.emit_binary(instrs, BinOpV2::Sub, op_ty, flipped, sign),
+            ovf,
+        )
+    }
+
     fn eval_binop_with_overflow(
         &mut self,
         op: BinOp,
@@ -2059,29 +2553,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 };
                 (res, ovf)
             }
-            BinOp::MulWithOverflow => {
-                let res = self.emit_mul(op_ty, lhs, rhs, instrs);
-                let zero = self.emit_const(instrs, op_ty, 0);
-                let a_is_zero = self.emit_binary(instrs, BinOpV2::Eq, op_ty, lhs, zero);
-                let a_is_nz = self.emit_binary(instrs, BinOpV2::Ne, op_ty, lhs, zero);
-                let a_is_zero_ty = self.emit_cast(instrs, a_is_zero, IntTy::U32, op_ty, false);
-                let safe_a = self.emit_binary(instrs, BinOpV2::Or, op_ty, lhs, a_is_zero_ty);
-                let q = self.emit_div_rem(false, op_ty, res, safe_a, instrs);
-                let q_ne_b = self.emit_binary(instrs, BinOpV2::Ne, op_ty, q, rhs);
-                let div_ovf = self.emit_binary(instrs, BinOpV2::And, IntTy::U32, a_is_nz, q_ne_b);
-                let ovf = if signed {
-                    let neg_one = self.emit_const(instrs, op_ty, op_ty.mask());
-                    let int_min = self.emit_const(instrs, op_ty, op_ty.sign_bit());
-                    let a_is_neg1 = self.emit_binary(instrs, BinOpV2::Eq, op_ty, lhs, neg_one);
-                    let b_is_min = self.emit_binary(instrs, BinOpV2::Eq, op_ty, rhs, int_min);
-                    let neg1_min =
-                        self.emit_binary(instrs, BinOpV2::And, IntTy::U32, a_is_neg1, b_is_min);
-                    self.emit_binary(instrs, BinOpV2::Or, IntTy::U32, neg1_min, div_ovf)
-                } else {
-                    div_ovf
-                };
-                (res, ovf)
-            }
+            BinOp::MulWithOverflow => self.emit_mul_overflow(op_ty, lhs, rhs, instrs),
             other => {
                 return Err(format!(
                     "internal error: `{other:?}` is not a checked-overflow binary op"
@@ -2280,6 +2752,20 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     (AggregateKind::Tuple | AggregateKind::Closure(..), Shape::Struct(_))
                     | (AggregateKind::Adt(_, _, _, _, None), Shape::Struct(_))
                     | (AggregateKind::RawPtr(..), _) => Ok(fields),
+                    // A union: the field it is built from, and nothing in the others.
+                    (AggregateKind::Adt(_, _, _, _, Some(active)), Shape::Struct(shapes)) => {
+                        let mut out = Vec::new();
+                        for (i, shape) in shapes.iter().enumerate() {
+                            if i != active.as_usize() {
+                                self.zero_leaves(std::slice::from_ref(shape), instrs, &mut out);
+                            } else if fields.len() == shape.leaf_count() as usize {
+                                out.append(&mut fields);
+                            } else {
+                                return Err(format!("unsupported MIR rvalue `{rv:?}`"));
+                            }
+                        }
+                        Ok(out)
+                    }
                     (AggregateKind::Adt(_, variant, _, _, None), Shape::Enum { tag, variants }) => {
                         let v = variant.as_usize();
                         let tag_val = self.emit_const(instrs, *tag, variants[v].discr);
@@ -2297,12 +2783,17 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 }
             }
             Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
-                let PlaceRef::Mem { addr, ty, len } = self.place(place, env, instrs)? else {
+                let place_ref = if matches!(rv, Rvalue::RawPtr(..)) {
+                    self.place_raw(place, env, instrs)?
+                } else {
+                    self.place(place, env, instrs)?
+                };
+                let PlaceRef::Mem { addr, ty, len } = place_ref else {
                     return Err(format!("internal error: `{place:?}` has no address"));
                 };
                 let word = int_scalar_info(IntTy::U32);
                 let mut out = vec![(self.emit_addr(instrs, addr), word)];
-                if has_metadata(ty) {
+                if has_metadata(self.tcx, ty) {
                     let len = len.ok_or_else(|| format!("no metadata for `{place:?}`"))?;
                     out.push((len, word));
                 }
@@ -2318,6 +2809,12 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 let word = int_scalar_info(IntTy::U32);
                 let from = self.pointee_ty(op)?;
                 let to = self.mono(*to).builtin_deref(true).ok_or_else(unsupported)?;
+                // What the two end in: the array that becomes a slice, or the type that
+                // becomes a trait object.
+                let typing_env = ty::TypingEnv::fully_monomorphized();
+                let (from, to) = self
+                    .tcx
+                    .struct_lockstep_tails_for_codegen(from, to, typing_env);
                 let mut out = self.eval_operand_leaves(op, env, instrs)?;
                 if let (TyKind::Array(_, len), TyKind::Slice(_)) = (from.kind(), to.kind()) {
                     let len = len.try_to_target_usize(self.tcx).ok_or_else(unsupported)?;
@@ -2494,8 +2991,13 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                         return Err(format!("align_of_val on unsized type `{ty}` is not supported"));
                     }
                 }
-                if !layout.is_sized() {
-                    return Err(format!("`{name}` of a `{ty}`"));
+                if !layout.is_sized() && name == "size_of_val" {
+                    // What ends in a slice: as long as the slice makes it.
+                    let [_, (len, _)] = self.eval_operand_leaves(args[0], env, instrs)?[..] else {
+                        return Err(format!("no length for `{:?}`", args[0]));
+                    };
+                    let size = self.unsized_size(instrs, ty, len)?;
+                    return Ok(Some(vec![(size, word)]));
                 }
                 let result = if name == "align_of_val" {
                     self.emit_const(instrs, IntTy::U32, layout.align.bytes())
@@ -2737,7 +3239,6 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
 impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
     /// The function's trap block, made on first use.
     fn trap_block(&mut self) -> u32 {
-        self.uses_trap = true;
         if self.dry.is_some() {
             return 0;
         }
@@ -2794,6 +3295,12 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             match &stmt.kind {
                 StatementKind::Assign(assign) => {
                     let (place, rv) = assign.as_ref();
+                    let in_frame = self.plan.mem_locals.get(&place.local);
+                    let whole = place.projection.is_empty();
+                    if whole && in_frame.is_some_and(|local| local.in_data.is_some()) {
+                        // The constant it is assigned is where it lives.
+                        continue;
+                    }
                     match self.place_mut(place, &env, &mut instrs)? {
                         // A zero-sized value has nothing to compute.
                         PlaceRef::Leaves { shape, .. } if shape.leaf_count() == 0 => {}
@@ -2811,10 +3318,8 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                     variant_index,
                 } => {
                     let enum_ty = self.mono(place.ty(body, tcx).ty);
-                    let Shape::Enum { tag, variants } = lower_shape(tcx, enum_ty)? else {
-                        return Err(format!("unsupported MIR statement `{:?}`", stmt.kind));
-                    };
-                    let discr = variants[variant_index.as_usize()].discr;
+                    let (tag, discrs) = enum_tag(tcx, enum_ty)?;
+                    let discr = discrs[variant_index.as_usize()];
                     match self.place_mut(place, &env, &mut instrs)? {
                         PlaceRef::Leaves { first, .. } => {
                             let tag_val = self.emit_const(&mut instrs, tag, discr);
@@ -2868,16 +3373,21 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                 }
             }
             // Reaching it is undefined behavior, which a trap refines.
-            TerminatorKind::Unreachable => {
-                self.uses_trap = true;
-                TermV2::Trap
-            }
+            TerminatorKind::Unreachable => TermV2::Trap,
             TerminatorKind::Goto { target, .. } => {
                 let (tgt_ir, args) = self.edge(*target, &env, &mut instrs)?;
                 TermV2::Jump {
                     target: tgt_ir,
                     args,
                 }
+            }
+            // A function of another crate that takes its overflow checks from the crate
+            // that uses it brings them along: they are made only where this crate asks.
+            TerminatorKind::Assert { msg, target, .. }
+                if !tcx.sess.overflow_checks() && msg.is_optional_overflow_check() =>
+            {
+                let (target, args) = self.edge(*target, &env, &mut instrs)?;
+                TermV2::Jump { target, args }
             }
             TerminatorKind::Assert {
                 cond,
@@ -2910,10 +3420,31 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
             TerminatorKind::Drop { place, target, .. } => {
                 let place_ty = self.mono(place.ty(body, tcx).ty);
                 let typing_env = ty::TypingEnv::fully_monomorphized();
+                let tail = tcx.struct_tail_for_codegen(place_ty, typing_env);
+                if matches!(tail.kind(), TyKind::Dynamic(..)) {
+                    return Err(format!("dropping a trait object `{place_ty}` is not supported"));
+                }
                 if place_ty.needs_drop(tcx, typing_env) {
-                    return Err(format!(
-                        "unsupported MIR Drop terminator for type `{place_ty:?}` with non-trivial drop glue"
-                    ));
+                    // The drop glue takes the address of the value, and what a pointer to
+                    // one holds besides.
+                    let glue = Instance::resolve_drop_glue(tcx, place_ty);
+                    let callee = *self.module.funcs.get(&glue).ok_or_else(|| {
+                        format!("internal error: the drop glue of `{place_ty}` was not collected")
+                    })?;
+                    let PlaceRef::Mem { addr, ty, len } = self.place(place, &env, &mut instrs)?
+                    else {
+                        return Err(format!("internal error: `{place:?}` is not in memory"));
+                    };
+                    let mut args = Vec::new();
+                    if self.module.takes_sp[callee as usize] {
+                        args.push(self.callee_sp(&env, &mut instrs)?);
+                    }
+                    args.push(self.emit_addr(&mut instrs, addr));
+                    if has_metadata(tcx, ty) {
+                        args.push(len.ok_or_else(|| format!("no metadata for `{place:?}`"))?);
+                    }
+                    let dst = self.alloc_val(IntTy::U32);
+                    instrs.push(InstrV2::Call { dst, callee, args });
                 }
                 let (tgt_ir, args) = self.edge(*target, &env, &mut instrs)?;
                 TermV2::Jump {
@@ -3143,10 +3674,7 @@ impl<'a, 'tcx> FnLowerCtx<'a, 'tcx> {
                             args: edge_args,
                         }
                     }
-                    _ => {
-                        self.uses_trap = true;
-                        TermV2::Trap
-                    }
+                    _ => TermV2::Trap,
                 }
             }
             other => {
@@ -3485,7 +4013,7 @@ fn lower_function_mir<'a, 'tcx>(
         trap_block_idx: None,
         uses_data: false,
         uses_linear_mem: false,
-        uses_trap: false,
+        indexed: Vec::new(),
     };
 
     // 1. What each block reads before assigning it, and what it assigns: a dry run of the
@@ -3498,6 +4026,7 @@ fn lower_function_mir<'a, 'tcx>(
             ctx.lower_block(bb, HashMap::new())?;
             ctx.value_types.clear();
             ctx.consts.clear();
+            ctx.indexed.clear();
         }
         use_before_def.insert(bb, ctx.dry.take().unwrap_or_default());
         block_defs.insert(bb, std::mem::take(&mut ctx.defs));
@@ -3650,7 +4179,6 @@ fn lower_function_mir<'a, 'tcx>(
         let ir_idx = ctx.bb_to_ir[&bb] as usize;
         let params = block_param_ids[ir_idx].clone();
         let (instrs, term) = if doomed.contains(&bb) {
-            ctx.uses_trap = true;
             (Vec::new(), TermV2::Trap)
         } else {
             let env: HashMap<LocalSlot, u32> = ctx.block_param_slots[ir_idx]
@@ -3676,6 +4204,17 @@ fn lower_function_mir<'a, 'tcx>(
         blocks,
     };
 
+    // The stack pointer is the first parameter, and the frame is below it.
+    let root = takes_sp.then(|| func.blocks[0].params[0]);
+    let below = |offset: u32| offset as i32 - plan.frame_size as i32;
+    let slot = |&(at, size): &(u32, u32)| root.map(|sp| (sp, below(at), below(at + size)));
+    let stack = frame::StackInfo {
+        root,
+        taken: Vec::new(),
+        slots: plan.slots.iter().filter_map(slot).collect(),
+        indexed: ctx.indexed,
+    };
+
     Ok(LoweredFn {
         ret_ty: func.ret_ty,
         func,
@@ -3683,6 +4222,6 @@ fn lower_function_mir<'a, 'tcx>(
         stack_args: stack_slots.len(),
         uses_data: ctx.uses_data,
         uses_linear_mem: ctx.uses_linear_mem,
-        uses_trap: ctx.uses_trap,
+        stack,
     })
 }
