@@ -119,6 +119,16 @@ fn_pointer_wide_args	off	ok
 fn_pointer_wide_args	on	ok
 for_range	off	ok
 for_range	on	ok
+frame_index_beside_scalars	off	ok
+frame_index_beside_scalars	on	ok
+frame_pointer_in_local	off	ok
+frame_pointer_in_local	on	ok
+frame_raw_pointer_walk	off	ok
+frame_raw_pointer_walk	on	ok
+frame_refs_into_recursion	off	ok
+frame_refs_into_recursion	on	ok
+frame_widths_in_loops	off	ok
+frame_widths_in_loops	on	ok
 generic_closure_arg	off	ok
 generic_closure_arg	on	ok
 generic_fn	off	ok
