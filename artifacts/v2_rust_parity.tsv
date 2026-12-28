@@ -183,6 +183,8 @@ iter_sum	off	ok
 iter_sum	on	ok
 large_array_copy	off	ok
 large_array_copy	on	ok
+loads_handed_on	off	ok
+loads_handed_on	on	ok
 loop_break_value	off	ok
 loop_break_value	on	ok
 loop_checks_kept	off	ok

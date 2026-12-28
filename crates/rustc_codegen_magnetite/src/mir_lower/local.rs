@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::inline;
+use super::{carry, inline};
 use magnetite_ir_v2::{BinOpV2, CastOp, FunctionV2, InstrV2, IntTy, MemWidth};
 
 /// Whether an instruction that reads `val`, a value of `ty`, can hold it itself.
@@ -363,7 +363,28 @@ impl Block<'_> {
 /// Writes each block of `f` with what it works out twice worked out once. What this
 /// leaves unread is still there.
 pub(super) fn share(f: &mut FunctionV2) {
-    for block in &mut f.blocks {
+    let only = carry::only_edges(f);
+    // The sums each block written so far knows its values as.
+    let mut ends: Vec<Option<HashMap<u32, (u32, u64)>>> = vec![None; f.blocks.len()];
+    for b in 0..f.blocks.len() {
+        // A parameter that came as the sum of another and a constant is known as that:
+        // an address is then formed here as the block before formed it.
+        let mut came = Vec::new();
+        if let Some((from, then)) = only[b] {
+            if let Some(sums) = &ends[from] {
+                let args = carry::args_of(&f.blocks[from].term, then);
+                let params = &f.blocks[b].params;
+                for (param, arg) in params.iter().zip(args) {
+                    let Some(&(base, offset)) = sums.get(arg) else {
+                        continue;
+                    };
+                    if let Some(at) = args.iter().position(|arg| *arg == base) {
+                        came.push((*param, params[at], offset));
+                    }
+                }
+            }
+        }
+        let block = &mut f.blocks[b];
         let mut addresses = HashSet::new();
         for instr in block.instrs.iter().rev() {
             match *instr {
@@ -395,11 +416,16 @@ pub(super) fn share(f: &mut FunctionV2) {
             held: Vec::new(),
             addresses,
         };
+        for (param, base, offset) in came {
+            work.sums.insert(param, (base, offset));
+            work.summed.insert((base, offset), param);
+        }
         for instr in &block.instrs {
             work.instr(instr);
         }
         block.term = inline::map_term(&block.term, &|value| work.value(value), &|b| b);
         block.instrs = work.out;
+        ends[b] = Some(work.sums);
     }
 }
 
@@ -647,6 +673,56 @@ mod tests {
         let shifts =
             |instr: &InstrV2| matches!(instr, InstrV2::Binary { op, .. } if *op == BinOpV2::Shl);
         assert_eq!((loads(&after), count(&after, shifts)), (2, 1));
+    }
+
+    /// A block that takes a value and that value with eight added, by one edge or by two
+    /// that give them in either order, and returns how far apart they are.
+    fn apart_in_the_block_after(two_edges: bool) -> ModuleV2 {
+        let mut b = Build::new();
+        let base = b.op_const(BinOpV2::Shl, 0, 3);
+        let end = b.op_const(BinOpV2::Add, base, 8);
+        let (low, high, apart) = (b.value(U32), b.value(U32), b.value(U32));
+        let mut m = b.module(0);
+        let f = &mut m.functions[0];
+        let target = 1;
+        f.blocks[0].term = if two_edges {
+            TermV2::BrIf {
+                cond: 1,
+                then_target: target,
+                then_args: vec![base, end],
+                else_target: target,
+                else_args: vec![end, base],
+            }
+        } else {
+            let args = vec![base, end];
+            TermV2::Jump { target, args }
+        };
+        f.blocks.push(BlockV2 {
+            params: vec![low, high],
+            instrs: vec![InstrV2::Binary {
+                dst: apart,
+                op: BinOpV2::Sub,
+                op_ty: U32,
+                lhs: high,
+                rhs: low,
+            }],
+            term: TermV2::Return { val: apart },
+        });
+        m
+    }
+
+    /// A parameter that came by the only edge as a sum is known as the sum.
+    #[test]
+    fn a_sum_handed_to_a_block_is_known_there() {
+        let subtracts = |m: &ModuleV2| {
+            let sub = BinOpV2::Sub;
+            let instrs = m.functions[0].blocks[1].instrs.iter();
+            instrs
+                .filter(|instr| matches!(instr, InstrV2::Binary { op, .. } if *op == sub))
+                .count()
+        };
+        assert_eq!(subtracts(&shared(&apart_in_the_block_after(false))), 0);
+        assert_eq!(subtracts(&shared(&apart_in_the_block_after(true))), 1);
     }
 
     /// How far apart two sums of one value are, and whether they are the same, does not
