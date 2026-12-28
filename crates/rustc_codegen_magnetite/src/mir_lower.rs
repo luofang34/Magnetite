@@ -65,7 +65,8 @@
 //!   calls until the passes above have run, and take the place of the calls left after.
 //! - Within a block, an operation made before is not made again, bytes loaded or stored
 //!   before are not loaded again while nothing can have written them, and the constants
-//!   in an address are added last, where the load or store holds them (`local`).
+//!   in an address are added last, where the load or store holds them; a value cut or
+//!   shifted out of one that holds it beside others is the value that was put in (`local`).
 //! - A block that one edge leads to is handed what the block before that edge made and it
 //!   would make again, a load while nothing is written between the two (`carry`).
 //! - A branch on a comparison with zero, or on the equality of two values, tests the value

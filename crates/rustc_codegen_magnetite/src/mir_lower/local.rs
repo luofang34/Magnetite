@@ -9,7 +9,9 @@
 //!   load holds itself;
 //! - gives an operation made before the value it had then;
 //! - gives a load of bytes that were loaded or stored before, with nothing written since
-//!   that could have reached them, the value they had.
+//!   that could have reached them, the value they had;
+//! - gives the cut or the shift that takes a value out of one that holds it beside others,
+//!   as an `Option<u16>` is held in a word, the value that was put in.
 
 use std::collections::{HashMap, HashSet};
 
@@ -61,7 +63,13 @@ struct Block<'a> {
     held: Vec<Held>,
     /// The values that addresses are made of.
     addresses: HashSet<u32>,
+    /// The values a value holds side by side and nothing else: for each the bit it
+    /// starts at and how many bits it is, which is all of its type.
+    packed: HashMap<u32, Vec<Part>>,
 }
+
+/// A value held in another: the bit it starts at, its bits, the value.
+type Part = (u32, u32, u32);
 
 impl Block<'_> {
     fn value(&self, value: u32) -> u32 {
@@ -247,6 +255,123 @@ impl Block<'_> {
         })
     }
 
+    /// What `value` holds side by side: itself, if nothing more is known.
+    fn held_in(&self, value: u32) -> Vec<Part> {
+        let whole = || vec![(0, self.ty(value).bit_width(), value)];
+        self.packed.get(&value).cloned().unwrap_or_else(whole)
+    }
+
+    /// Makes `dst`, of `ty`, the value with `parts` and nothing else, if that takes no
+    /// more than a cast. Whether it did.
+    fn unpack(&mut self, dst: u32, ty: IntTy, parts: &[Part]) -> bool {
+        match *parts {
+            [] => {
+                self.konst(Some(dst), ty, 0);
+            }
+            [(0, bits, value)] if bits == ty.bit_width() => {
+                let from = self.ty(value);
+                self.cast(dst, CastOp::Bitcast, from, ty, value);
+            }
+            [(0, bits, value)] if bits < ty.bit_width() => {
+                let from = self.ty(value);
+                self.cast(dst, CastOp::ZExt, from, ty, value);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// `dst` as `lhs >> rhs` or as the low bits of `lhs`, if `lhs` holds values side by
+    /// side that the shift or the cut leaves whole: `dst` is then the value left, or is
+    /// known to hold the values left. Whether `dst` was made.
+    fn taken_apart(&mut self, dst: u32, ty: IntTy, lhs: u32, from: u32, to: u32) -> bool {
+        let Some(parts) = self.packed.get(&lhs) else {
+            return false;
+        };
+        let mut left = Vec::new();
+        for &(at, bits, value) in parts {
+            let end = at + bits;
+            if end <= from || at >= to {
+                continue;
+            }
+            if at < from || end > to {
+                return false;
+            }
+            left.push((at - from, bits, value));
+        }
+        if self.unpack(dst, ty, &left) {
+            return true;
+        }
+        self.packed.insert(dst, left);
+        false
+    }
+
+    /// Notes what `dst`, made by `op` of `lhs` and `rhs`, holds side by side.
+    fn pack(&mut self, dst: u32, op: BinOpV2, ty: IntTy, lhs: u32, rhs: u32) {
+        let dst = self.value(dst);
+        let parts = match op {
+            BinOpV2::Shl => {
+                let Some(&by) = self.consts.get(&rhs) else {
+                    return;
+                };
+                let (Some(parts), Ok(by)) = (self.packed.get(&lhs), u32::try_from(by)) else {
+                    return;
+                };
+                let fits = |&(at, bits, _): &Part| by < ty.bit_width() - at - bits + 1;
+                if by >= ty.bit_width() || !parts.iter().all(fits) {
+                    return;
+                }
+                let moved = |&(at, bits, value): &Part| (at + by, bits, value);
+                parts.iter().map(moved).collect()
+            }
+            BinOpV2::Or | BinOpV2::Xor | BinOpV2::Add => {
+                let (Some(left), Some(right)) = (self.packed.get(&lhs), self.packed.get(&rhs))
+                else {
+                    return;
+                };
+                let apart = |a: &Part, b: &Part| a.0 + a.1 <= b.0 || b.0 + b.1 <= a.0;
+                if !left.iter().all(|a| right.iter().all(|b| apart(a, b))) {
+                    return;
+                }
+                let mut both: Vec<Part> = left.iter().chain(right).copied().collect();
+                both.sort_unstable();
+                both
+            }
+            _ => return,
+        };
+        self.packed.entry(dst).or_insert(parts);
+    }
+
+    fn cast(&mut self, dst: u32, op: CastOp, src_ty: IntTy, dst_ty: IntTy, src: u32) {
+        if src_ty == dst_ty && matches!(op, CastOp::Bitcast | CastOp::ZExt) {
+            return self.is(dst, src);
+        }
+        let key = (1, op as u8, dst_ty as u8, src, 0);
+        let made = match self.made.get(&key) {
+            Some(&found) => {
+                self.is(dst, found);
+                found
+            }
+            None => {
+                self.made.insert(key, dst);
+                self.out.push(InstrV2::Cast {
+                    dst,
+                    op,
+                    src_ty,
+                    dst_ty,
+                    src,
+                });
+                dst
+            }
+        };
+        // Bits above the value extended are zero; the same bits are the same values.
+        let same_bits = op == CastOp::Bitcast && src_ty.bit_width() == dst_ty.bit_width();
+        if op == CastOp::ZExt || same_bits {
+            let parts = self.held_in(src);
+            self.packed.entry(made).or_insert(parts);
+        }
+    }
+
     fn instr(&mut self, instr: &InstrV2) {
         match instr.clone() {
             InstrV2::Const { dst, ty, val } => {
@@ -259,7 +384,22 @@ impl Block<'_> {
                 op_ty,
                 lhs,
                 rhs,
-            } => self.arithmetic(dst, op, op_ty, self.value(lhs), self.value(rhs)),
+            } => {
+                let (lhs, rhs) = (self.value(lhs), self.value(rhs));
+                let bits = op_ty.bit_width();
+                let by = self
+                    .consts
+                    .get(&rhs)
+                    .copied()
+                    .filter(|&by| by < u64::from(bits));
+                if let (BinOpV2::ShrU, Some(by)) = (op, by) {
+                    if self.taken_apart(dst, op_ty, lhs, by as u32, bits) {
+                        return;
+                    }
+                }
+                self.arithmetic(dst, op, op_ty, lhs, rhs);
+                self.pack(dst, op, op_ty, lhs, rhs);
+            }
             InstrV2::Cast {
                 dst,
                 op,
@@ -268,20 +408,11 @@ impl Block<'_> {
                 src,
             } => {
                 let src = self.value(src);
-                let key = (1, op as u8, dst_ty as u8, src, 0);
-                match self.made.get(&key) {
-                    Some(&found) => self.is(dst, found),
-                    None => {
-                        self.made.insert(key, dst);
-                        self.out.push(InstrV2::Cast {
-                            dst,
-                            op,
-                            src_ty,
-                            dst_ty,
-                            src,
-                        });
-                    }
+                let cut = op == CastOp::Trunc && dst_ty.bit_width() < src_ty.bit_width();
+                if cut && self.taken_apart(dst, dst_ty, src, 0, dst_ty.bit_width()) {
+                    return;
                 }
+                self.cast(dst, op, src_ty, dst_ty, src);
             }
             InstrV2::Load {
                 dst,
@@ -415,6 +546,7 @@ pub(super) fn share(f: &mut FunctionV2) {
             made: HashMap::new(),
             held: Vec::new(),
             addresses,
+            packed: HashMap::new(),
         };
         for (param, base, offset) in came {
             work.sums.insert(param, (base, offset));
@@ -506,6 +638,18 @@ mod tests {
 
         fn store(&mut self, width: MemWidth, addr: u32, val: u32) {
             self.instrs.push(InstrV2::Store { width, addr, val });
+        }
+
+        fn cast(&mut self, op: CastOp, src_ty: IntTy, dst_ty: IntTy, src: u32) -> u32 {
+            let dst = self.value(dst_ty);
+            self.instrs.push(InstrV2::Cast {
+                dst,
+                op,
+                src_ty,
+                dst_ty,
+                src,
+            });
+            dst
         }
 
         fn module(self, ret: u32) -> ModuleV2 {
@@ -673,6 +817,89 @@ mod tests {
         let shifts =
             |instr: &InstrV2| matches!(instr, InstrV2::Binary { op, .. } if *op == BinOpV2::Shl);
         assert_eq!((loads(&after), count(&after, shifts)), (2, 1));
+    }
+
+    /// A byte of `a` and a half of `b` put side by side by `op`, the half `up` bits
+    /// above the byte, and read back by two cuts, the second after a shift of `down`.
+    fn side_by_side(op: BinOpV2, up: u64, down: u64) -> ModuleV2 {
+        let (byte_ty, half_ty) = (IntTy::U8, IntTy::U16);
+        let mut b = Build::new();
+        let byte = b.cast(CastOp::Trunc, U32, byte_ty, 0);
+        let half = b.cast(CastOp::Trunc, U32, half_ty, 1);
+        let low = b.cast(CastOp::ZExt, byte_ty, U32, byte);
+        let wide = b.cast(CastOp::ZExt, half_ty, U32, half);
+        let high = b.op_const(BinOpV2::Shl, wide, up);
+        let both = b.op(op, low, high);
+        let byte_back = b.cast(CastOp::Trunc, U32, byte_ty, both);
+        let shifted = b.op_const(BinOpV2::ShrU, both, down);
+        let half_back = b.cast(CastOp::Trunc, U32, half_ty, shifted);
+        let one = b.cast(CastOp::ZExt, byte_ty, U32, byte_back);
+        let other = b.cast(CastOp::ZExt, half_ty, U32, half_back);
+        let other = b.op_const(BinOpV2::Shl, other, 3);
+        let ret = b.op(BinOpV2::Sub, one, other);
+        b.module(ret)
+    }
+
+    /// The shifts down and the cuts left in the block.
+    fn unpacking(m: &ModuleV2) -> (usize, usize) {
+        let down =
+            |instr: &InstrV2| matches!(instr, InstrV2::Binary { op, .. } if *op == BinOpV2::ShrU);
+        let cut =
+            |instr: &InstrV2| matches!(instr, InstrV2::Cast { op, .. } if *op == CastOp::Trunc);
+        (count(m, down), count(m, cut))
+    }
+
+    #[test]
+    fn values_put_side_by_side_are_taken_apart_as_they_were() {
+        // Only the cuts that made the byte and the half are left.
+        for op in [BinOpV2::Or, BinOpV2::Xor, BinOpV2::Add] {
+            for up in [8, 16] {
+                assert_eq!(unpacking(&shared(&side_by_side(op, up, up))), (0, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_cut_through_or_laid_over_another_is_worked_out() {
+        for op in [BinOpV2::Or, BinOpV2::Xor, BinOpV2::Add] {
+            // The shift leaves half of the half below the cut.
+            assert_eq!(unpacking(&shared(&side_by_side(op, 16, 24))), (1, 3));
+            // The shift leaves the half eight bits up, and the cut takes half of it.
+            assert_eq!(unpacking(&shared(&side_by_side(op, 16, 8))), (1, 3));
+            // The half lies over the byte.
+            assert_eq!(unpacking(&shared(&side_by_side(op, 4, 4))), (1, 4));
+            // The top of the half is shifted out of the value.
+            assert_eq!(unpacking(&shared(&side_by_side(op, 24, 24))), (1, 4));
+        }
+    }
+
+    #[test]
+    fn a_sum_that_may_carry_is_not_side_by_side() {
+        // `((h + h) + (byte << 16)) >> 16`: the sum of the halves carries into the byte.
+        let mut b = Build::new();
+        let byte = b.cast(CastOp::Trunc, U32, IntTy::U8, 0);
+        let half = b.cast(CastOp::Trunc, U32, IntTy::U16, 1);
+        let wide = b.cast(CastOp::ZExt, IntTy::U16, U32, half);
+        let twice = b.op(BinOpV2::Add, wide, wide);
+        let low = b.cast(CastOp::ZExt, IntTy::U8, U32, byte);
+        let high = b.op_const(BinOpV2::Shl, low, 16);
+        let both = b.op(BinOpV2::Add, twice, high);
+        let ret = b.op_const(BinOpV2::ShrU, both, 16);
+        assert_eq!(unpacking(&shared(&b.module(ret))).0, 1);
+    }
+
+    #[test]
+    fn what_is_left_of_a_value_cut_through_is_not_the_value() {
+        // `h as u32 as u8 as u32 as u16`: the low byte of the half, not the half.
+        let mut b = Build::new();
+        let half = b.cast(CastOp::Trunc, U32, IntTy::U16, 1);
+        let wide = b.cast(CastOp::ZExt, IntTy::U16, U32, half);
+        let cut = b.cast(CastOp::Trunc, U32, IntTy::U8, wide);
+        let again = b.cast(CastOp::ZExt, IntTy::U8, U32, cut);
+        let back = b.cast(CastOp::Trunc, U32, IntTy::U16, again);
+        let ret = b.cast(CastOp::ZExt, IntTy::U16, U32, back);
+        // The cut of the half and the cut through it.
+        assert_eq!(unpacking(&shared(&b.module(ret))), (0, 2));
     }
 
     /// A block that takes a value and that value with eight added, by one edge or by two
