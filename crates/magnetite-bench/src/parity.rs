@@ -85,7 +85,7 @@ pub struct ParityRow {
     pub unsupported: Option<String>,
 }
 
-fn probes_dir() -> PathBuf {
+pub(crate) fn probes_dir() -> PathBuf {
     repo_root().join("crates/magnetite-bench/probes")
 }
 
@@ -108,7 +108,7 @@ fn on_off(flag: bool) -> &'static str {
     }
 }
 
-fn rustc() -> Command {
+pub(crate) fn rustc() -> Command {
     let mut cmd = Command::new("rustc");
     cmd.env_remove("RUSTFLAGS")
         .env_remove("RUSTC")
