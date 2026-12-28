@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use super::frame::StackInfo;
-use magnetite_ir_v2::{FunctionV2, InstrV2, TermV2};
+use magnetite_ir_v2::{FunctionV2, InstrV2, IntTy, TermV2};
 
 /// The values `instr` reads.
 fn read_by(instr: &mut InstrV2) -> Vec<&mut u32> {
@@ -205,10 +205,305 @@ fn drop(f: &mut FunctionV2) {
     }
 }
 
+/// Drops aligned stores strictly inside `static_range` (`[base, end)`) when no function in
+/// `functions` loads from memory, every store in the module targets an aligned constant
+/// address strictly inside `static_range`, and no non-store instruction or terminator reads a
+/// `U32` constant in `[base, end]`.
+pub(super) fn drop_stores_never_loaded(
+    functions: &mut [FunctionV2],
+    static_range: (u32, u32),
+) -> bool {
+    let (base, end) = static_range;
+    if base >= end {
+        return false;
+    }
+    let loads = |f: &FunctionV2| {
+        let mut instrs = f.blocks.iter().flat_map(|b| &b.instrs);
+        instrs.any(|instr| matches!(instr, InstrV2::Load { .. }))
+    };
+    if functions.iter().any(loads) {
+        return false;
+    }
+    let mut has_store = false;
+    for f in functions.iter() {
+        let mut consts: HashMap<u32, u32> = HashMap::new();
+        for instr in f.blocks.iter().flat_map(|b| &b.instrs) {
+            if let InstrV2::Const {
+                dst,
+                ty: IntTy::U32,
+                val,
+            } = *instr
+            {
+                consts.insert(dst, val as u32);
+            }
+        }
+        loop {
+            let mut changed = false;
+            for instr in f.blocks.iter().flat_map(|b| &b.instrs) {
+                if let InstrV2::Copy { dst, src } = *instr {
+                    if f.value_types.get(dst as usize) == Some(&IntTy::U32) {
+                        if let Some(&c) = consts.get(&src) {
+                            if consts.insert(dst, c) != Some(c) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let in_static_const = |v: u32| consts.get(&v).is_some_and(|&c| base <= c && c <= end);
+        for block in &f.blocks {
+            for instr in &block.instrs {
+                match instr {
+                    InstrV2::Store { width, addr, .. } => {
+                        let Some(&a) = consts.get(addr) else {
+                            return false;
+                        };
+                        let bytes = width.bytes();
+                        let in_static = a >= base
+                            && a.checked_add(bytes).is_some_and(|e| e <= end)
+                            && a % bytes == 0;
+                        if !in_static {
+                            return false;
+                        }
+                        has_store = true;
+                    }
+                    InstrV2::Binary { lhs, rhs, .. } => {
+                        if in_static_const(*lhs) || in_static_const(*rhs) {
+                            return false;
+                        }
+                    }
+                    InstrV2::Cast { src, .. } => {
+                        if in_static_const(*src) {
+                            return false;
+                        }
+                    }
+                    InstrV2::Call { args, .. } => {
+                        if args.iter().any(|&a| in_static_const(a)) {
+                            return false;
+                        }
+                    }
+                    InstrV2::Const { .. } | InstrV2::Copy { .. } | InstrV2::Load { .. } => {}
+                }
+            }
+            match &block.term {
+                TermV2::Return { val } => {
+                    if in_static_const(*val) {
+                        return false;
+                    }
+                }
+                TermV2::Jump { args, .. } => {
+                    if args.iter().any(|&a| in_static_const(a)) {
+                        return false;
+                    }
+                }
+                TermV2::BrIf {
+                    cond,
+                    then_args,
+                    else_args,
+                    ..
+                } => {
+                    if in_static_const(*cond)
+                        || then_args.iter().any(|&a| in_static_const(a))
+                        || else_args.iter().any(|&a| in_static_const(a))
+                    {
+                        return false;
+                    }
+                }
+                TermV2::Trap => {}
+            }
+        }
+    }
+    if !has_store {
+        return false;
+    }
+    for f in functions {
+        for block in &mut f.blocks {
+            block
+                .instrs
+                .retain(|instr| !matches!(instr, InstrV2::Store { .. }));
+        }
+        drop_unread(f);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use magnetite_ir_v2::{BinOpV2, BlockV2, IntTy};
+    use magnetite_ir_v2::{BinOpV2, BlockV2, IntTy, MemWidth};
+
+    /// `f(a)`: stores `a` at 8 and returns it, or the word at 8 if `loads`.
+    fn storing(loads: bool) -> FunctionV2 {
+        let width = MemWidth::Word;
+        let mut instrs = vec![
+            InstrV2::Const {
+                dst: 1,
+                ty: IntTy::U32,
+                val: 8,
+            },
+            InstrV2::Store {
+                width,
+                addr: 1,
+                val: 0,
+            },
+        ];
+        if loads {
+            instrs.push(InstrV2::Load {
+                dst: 2,
+                width,
+                signed: false,
+                dst_ty: IntTy::U32,
+                addr: 1,
+            });
+        }
+        let entry = BlockV2 {
+            params: vec![0],
+            instrs,
+            term: TermV2::Return {
+                val: if loads { 2 } else { 0 },
+            },
+        };
+        FunctionV2 {
+            name: b"f".to_vec(),
+            value_types: vec![IntTy::U32; 3],
+            param_count: 1,
+            ret_ty: IntTy::U32,
+            blocks: vec![entry],
+        }
+    }
+
+    #[test]
+    fn stores_go_only_where_no_function_loads() {
+        let stores = |functions: &[FunctionV2]| {
+            let instrs = functions.iter().flat_map(|f| &f.blocks[0].instrs);
+            instrs
+                .filter(|instr| matches!(instr, InstrV2::Store { .. }))
+                .count()
+        };
+        let mut none_loads = [storing(false), storing(false)];
+        assert!(drop_stores_never_loaded(&mut none_loads, (8, 16)));
+        assert_eq!(stores(&none_loads), 0);
+        // The address went with the store that read it.
+        assert!(none_loads[0].blocks[0].instrs.is_empty());
+        let mut one_loads = [storing(false), storing(true)];
+        assert!(!drop_stores_never_loaded(&mut one_loads, (8, 16)));
+        assert_eq!(stores(&one_loads), 2);
+        // Stores outside static data range or to non-constant addresses stay.
+        let mut outside = [storing(false)];
+        assert!(!drop_stores_never_loaded(&mut outside, (16, 32)));
+        assert_eq!(stores(&outside), 1);
+        let mut param_addr = [FunctionV2 {
+            name: b"f".to_vec(),
+            value_types: vec![IntTy::U32; 2],
+            param_count: 2,
+            ret_ty: IntTy::U32,
+            blocks: vec![BlockV2 {
+                params: vec![0, 1],
+                instrs: vec![InstrV2::Store {
+                    width: MemWidth::Word,
+                    addr: 0,
+                    val: 1,
+                }],
+                term: TermV2::Return { val: 1 },
+            }],
+        }];
+        assert!(!drop_stores_never_loaded(&mut param_addr, (0, 64)));
+        assert_eq!(stores(&param_addr), 1);
+        // Misaligned constant store inside static range can trap and must stay.
+        let mut misaligned = [FunctionV2 {
+            name: b"f".to_vec(),
+            value_types: vec![IntTy::U32; 2],
+            param_count: 1,
+            ret_ty: IntTy::U32,
+            blocks: vec![BlockV2 {
+                params: vec![0],
+                instrs: vec![
+                    InstrV2::Const {
+                        dst: 1,
+                        ty: IntTy::U32,
+                        val: 10,
+                    },
+                    InstrV2::Store {
+                        width: MemWidth::Word,
+                        addr: 1,
+                        val: 0,
+                    },
+                ],
+                term: TermV2::Return { val: 0 },
+            }],
+        }];
+        assert!(!drop_stores_never_loaded(&mut misaligned, (8, 16)));
+        assert_eq!(stores(&misaligned), 1);
+        // One unsafe store anywhere keeps all stores in the module.
+        let mut mixed_stores = [storing(false), misaligned[0].clone()];
+        assert!(!drop_stores_never_loaded(&mut mixed_stores, (8, 16)));
+        assert_eq!(stores(&mixed_stores), 2);
+        // Returning a constant inside static range exposes static data and keeps stores.
+        let mut returns_static = [
+            storing(false),
+            FunctionV2 {
+                name: b"get".to_vec(),
+                value_types: vec![IntTy::U32],
+                param_count: 0,
+                ret_ty: IntTy::U32,
+                blocks: vec![BlockV2 {
+                    params: vec![],
+                    instrs: vec![InstrV2::Const {
+                        dst: 0,
+                        ty: IntTy::U32,
+                        val: 8,
+                    }],
+                    term: TermV2::Return { val: 0 },
+                }],
+            },
+        ];
+        assert!(!drop_stores_never_loaded(&mut returns_static, (8, 16)));
+        assert_eq!(stores(&returns_static), 1);
+        // A static store whose value is a static address (e.g. CONFIG.name) still drops.
+        let mut stores_static_val = [FunctionV2 {
+            name: b"init".to_vec(),
+            value_types: vec![IntTy::U32; 2],
+            param_count: 0,
+            ret_ty: IntTy::U32,
+            blocks: vec![BlockV2 {
+                params: vec![],
+                instrs: vec![
+                    InstrV2::Const {
+                        dst: 0,
+                        ty: IntTy::U32,
+                        val: 8,
+                    },
+                    InstrV2::Const {
+                        dst: 1,
+                        ty: IntTy::U32,
+                        val: 12,
+                    },
+                    InstrV2::Store {
+                        width: MemWidth::Word,
+                        addr: 0,
+                        val: 1,
+                    },
+                ],
+                term: TermV2::Return { val: 0 },
+            }],
+        }];
+        // Returning 0 (which is 8, in range) keeps it.
+        assert!(!drop_stores_never_loaded(&mut stores_static_val, (8, 16)));
+        assert_eq!(stores(&stores_static_val), 1);
+        stores_static_val[0].value_types.push(IntTy::U32);
+        stores_static_val[0].blocks[0].instrs.push(InstrV2::Const {
+            dst: 2,
+            ty: IntTy::U32,
+            val: 0,
+        });
+        stores_static_val[0].blocks[0].term = TermV2::Return { val: 2 };
+        assert!(drop_stores_never_loaded(&mut stores_static_val, (8, 16)));
+        assert_eq!(stores(&stores_static_val), 0);
+    }
 
     #[test]
     fn a_parameter_only_handed_on_goes_with_what_fed_it() {

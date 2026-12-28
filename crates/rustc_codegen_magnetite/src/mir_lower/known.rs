@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
+use super::data::StaticData;
 use super::helper::{self, Helper};
 use super::inline;
 use magnetite_ir_v2::{
@@ -363,7 +364,14 @@ fn stack_derived(f: &FunctionV2, addresses: &[u32]) -> Vec<bool> {
     }
 }
 
-fn look(f: &FunctionV2, block: &BlockV2, entry: &Entry, addresses: &[u32]) -> Seen {
+fn look(
+    f: &FunctionV2,
+    block: &BlockV2,
+    entry: &Entry,
+    addresses: &[u32],
+    derived: &[bool],
+    data: &StaticData,
+) -> Seen {
     let mut seen = Seen::default();
     for (k, (&param, &range)) in block.params.iter().zip(&entry.ranges).enumerate() {
         seen.ranges.insert(param, range);
@@ -407,16 +415,35 @@ fn look(f: &FunctionV2, block: &BlockV2, entry: &Entry, addresses: &[u32]) -> Se
             InstrV2::Load {
                 dst,
                 width,
-                signed: false,
+                signed,
                 dst_ty,
-                ..
+                addr,
             } => {
-                let hi = width.as_int_ty().mask() & dst_ty.mask();
-                (dst, Range { lo: 0, hi })
+                // Static data is what it was written as, unless `addr` tracks a stack pointer.
+                let at = (!derived[addr as usize])
+                    .then(|| seen.ranges[&addr].single())
+                    .flatten();
+                let held = at.and_then(|at| data.read(u32::try_from(at).ok()?, width));
+                let range = match held {
+                    Some(raw) => {
+                        let of = width.as_int_ty();
+                        let above = raw >> (of.bit_width() - 1) != 0;
+                        let extended = if signed && above {
+                            raw | !of.mask()
+                        } else {
+                            raw
+                        };
+                        Range::only(extended & dst_ty.mask())
+                    }
+                    None if signed => Range::all(dst_ty),
+                    None => Range {
+                        lo: 0,
+                        hi: width.as_int_ty().mask() & dst_ty.mask(),
+                    },
+                };
+                (dst, range)
             }
-            InstrV2::Load { dst, .. } | InstrV2::Call { dst, .. } => {
-                (dst, Range::all(f.value_types[dst as usize]))
-            }
+            InstrV2::Call { dst, .. } => (dst, Range::all(f.value_types[dst as usize])),
             InstrV2::Store { .. } => continue,
         };
         if let Some(val) = range.single() {
@@ -772,7 +799,12 @@ impl Reached {
 }
 
 /// What is known on the way into each block of `f` that can be reached.
-fn entries(f: &FunctionV2, addresses: &[u32]) -> Option<Vec<Option<Entry>>> {
+fn entries(
+    f: &FunctionV2,
+    addresses: &[u32],
+    derived: &[bool],
+    data: &StaticData,
+) -> Option<Vec<Option<Entry>>> {
     let tys = |block: &BlockV2| -> Vec<IntTy> {
         let ty = |&param: &u32| f.value_types[param as usize];
         block.params.iter().map(ty).collect()
@@ -800,7 +832,7 @@ fn entries(f: &FunctionV2, addresses: &[u32]) -> Option<Vec<Option<Entry>>> {
         }
         let entry = known[b].as_ref()?.entry.clone();
         let block = &f.blocks[b];
-        let seen = look(f, block, &entry, addresses);
+        let seen = look(f, block, &entry, addresses, derived, data);
         for (cond, target, args) in ways(block, &seen) {
             let Some(edge) = along(f, block, (&entry, &seen), cond, args) else {
                 continue;
@@ -847,9 +879,14 @@ fn small(ty: IntTy, val: u64) -> bool {
 ///
 /// The constants of `addresses` are not numbers to it: what `frame` follows from a stack
 /// pointer stays the sum it was written as.
-pub(super) fn settle(f: &mut FunctionV2, helpers: &[Option<Helper>], addresses: &[u32]) -> bool {
+pub(super) fn settle(
+    f: &mut FunctionV2,
+    helpers: &[Option<Helper>],
+    addresses: &[u32],
+    data: &StaticData,
+) -> bool {
     let derived = stack_derived(f, addresses);
-    let Some(known) = entries(f, addresses) else {
+    let Some(known) = entries(f, addresses, &derived, data) else {
         return false;
     };
     let mut changed = false;
@@ -858,7 +895,7 @@ pub(super) fn settle(f: &mut FunctionV2, helpers: &[Option<Helper>], addresses: 
             continue;
         };
         let block = &f.blocks[b];
-        let seen = look(f, block, entry, addresses);
+        let seen = look(f, block, entry, addresses, &derived, data);
         let open: Vec<(u32, Vec<u32>)> = ways(block, &seen)
             .into_iter()
             .filter(|&(cond, _, args)| along(f, block, (entry, &seen), cond, args).is_some())
@@ -909,9 +946,14 @@ pub(super) fn settle(f: &mut FunctionV2, helpers: &[Option<Helper>], addresses: 
                 _ => None,
             };
             let ty = |dst: u32| f.value_types[dst as usize];
+            // A constant of any size is less than the load of it.
+            let read = match instr {
+                InstrV2::Load { dst, .. } => seen.ranges[dst].single().map(|val| (*dst, val)),
+                _ => None,
+            };
             let pinned =
                 pinned.filter(|&(dst, val)| !derived[dst as usize] && small(ty(dst), val));
-            instrs.push(match pinned {
+            instrs.push(match pinned.or(read) {
                 Some((dst, val)) => {
                     changed = true;
                     let ty = ty(dst);
@@ -943,7 +985,8 @@ mod tests {
     use super::super::prune;
     use super::*;
     use magnetite_ir_v2::{
-        eval_v2_module, validate_v2_module, ModuleV2, MINI_IR_V2_FEATURE_TRAP, MINI_IR_V2_VERSION,
+        eval_v2_module, validate_v2_module, MemWidth, ModuleV2, MINI_IR_V2_FEATURE_TRAP,
+        MINI_IR_V2_VERSION,
     };
 
     const U32: IntTy = IntTy::U32;
@@ -1054,7 +1097,7 @@ mod tests {
         let mut after = before.clone();
         let f = &mut after.functions[0];
         for _ in 0..4 {
-            if !settle(f, &[], &[]) {
+            if !settle(f, &[], &[], &StaticData::new(0)) {
                 break;
             }
             prune::drop_unread(f);
@@ -1186,7 +1229,12 @@ mod tests {
         let after = settled_module(&before);
         assert_eq!((branches(&after), subs(&after.functions[0])), (0, 0));
         let (mut kept, top) = build();
-        assert!(!settle(&mut kept.functions[0], &[], &[top]));
+        assert!(!settle(
+            &mut kept.functions[0],
+            &[],
+            &[top],
+            &StaticData::new(0)
+        ));
         assert_eq!(kept, before);
     }
 
@@ -1288,6 +1336,80 @@ mod tests {
         assert_eq!((branches(&after), traps(&after)), (2, 0));
     }
 
+    /// Eight bytes of static data at 64, in a memory of 128.
+    const DATA: [u8; 8] = [0x80, 0x01, 0xFF, 0x7F, 0x10, 0x20, 0x30, 0xC0];
+
+    /// The loads left of `f(a)`, which returns the load of `width` at `addr`, or at
+    /// `addr + a` if `moved`; checked to return what it did, or to trap as it did.
+    fn loads_left(addr: u64, width: MemWidth, signed: bool, moved: bool) -> usize {
+        let mut b = Build::new();
+        let (entry, params) = b.block(1);
+        let mut at = b.konst(entry, addr);
+        if moved {
+            at = b.op(entry, BinOpV2::Add, at, params[0]);
+        }
+        let dst = b.value(U32);
+        b.blocks[entry].instrs.push(InstrV2::Load {
+            dst,
+            width,
+            signed,
+            dst_ty: U32,
+            addr: at,
+        });
+        b.ret(entry, dst);
+        let mut before = b.module();
+        before.mem_size = 128;
+        assert!(validate_v2_module(&before));
+        let mut after = before.clone();
+        settle(
+            &mut after.functions[0],
+            &[],
+            &[],
+            &StaticData::holding(64, &DATA),
+        );
+        assert!(validate_v2_module(&after));
+        let mut mem = vec![0xA5u8; 128];
+        mem[64..72].copy_from_slice(&DATA);
+        for a in [0u64, 1, 2, 4, 60, 64, 0xFFFF_FFFC] {
+            let run = |m: &ModuleV2| {
+                let outcome = eval_v2_module(m, 0, &[a], &mem, 1000);
+                outcome.ok().map(|outcome| outcome.value)
+            };
+            assert_eq!(run(&after), run(&before), "{a}");
+        }
+        let instrs = after.functions[0].blocks[0].instrs.iter();
+        instrs
+            .filter(|instr| matches!(instr, InstrV2::Load { .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_load_of_static_data_is_what_the_data_holds() {
+        use MemWidth::{Byte, Half, Word};
+        for signed in [false, true] {
+            // Bytes and halves with and without their top bit.
+            for (addr, width) in [(64, Byte), (65, Byte), (66, Half), (64, Half), (70, Half)] {
+                assert_eq!(loads_left(addr, width, signed, false), 0, "{addr}");
+            }
+            assert_eq!(loads_left(64, Word, signed, false), 0);
+            assert_eq!(loads_left(68, Word, signed, false), 0);
+        }
+    }
+
+    #[test]
+    fn a_load_the_data_does_not_hold_whole_stays() {
+        use MemWidth::{Byte, Half, Word};
+        // Before the data, past its end, across its end.
+        assert_eq!(loads_left(60, Word, false, false), 1);
+        assert_eq!(loads_left(72, Byte, false, false), 1);
+        assert_eq!(loads_left(71, Half, false, false), 1);
+        // Not on a multiple of its width: the load traps.
+        assert_eq!(loads_left(65, Half, true, false), 1);
+        assert_eq!(loads_left(66, Word, false, false), 1);
+        // Not at one address.
+        assert_eq!(loads_left(64, Word, false, true), 1);
+    }
+
     #[test]
     fn ranges_hold_what_the_operations_can_give() {
         let grid = [
@@ -1373,7 +1495,6 @@ mod tests {
     #[test]
     fn comparison_narrowed_stack_pointer_stays_a_sum_for_frame() {
         use super::super::frame;
-        use magnetite_ir_v2::MemWidth;
         let mut b = Build::new();
         let (entry, _) = b.block(0);
         let (then_bb, then_p) = b.block(2);
@@ -1416,7 +1537,8 @@ mod tests {
         let mem = vec![0u8; 0x400];
         let want = eval_v2_module(&m, 0, &[], &mem, 10_000).unwrap().value;
         assert_eq!(want, 99);
-        settle(&mut m.functions[0], &[], &[sp]);
+        let empty = StaticData::new(0);
+        settle(&mut m.functions[0], &[], &[sp], &empty);
         prune::drop_unread(&mut m.functions[0]);
         frame::keep_frames_in_values(&mut m.functions, &[info]);
         let got = eval_v2_module(&m, 0, &[], &mem, 10_000).unwrap().value;

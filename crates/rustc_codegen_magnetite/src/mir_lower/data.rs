@@ -64,8 +64,22 @@ impl StaticData {
         }
     }
 
+    /// Data of `bytes` at `base`.
+    #[cfg(test)]
+    pub fn holding(base: u32, bytes: &[u8]) -> Self {
+        StaticData {
+            base,
+            bytes: bytes.to_vec(),
+            placed: HashMap::new(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
+    }
+
+    pub fn base(&self) -> u32 {
+        self.base
     }
 
     /// The first address past the data, a multiple of 8.
@@ -75,6 +89,17 @@ impl StaticData {
         self.base
             .checked_add(len)
             .expect("static data extends past 4 GiB")
+    }
+
+    /// What a load of `width` at `addr` finds, before it is extended: the data holds all
+    /// its bytes, which nothing but `init_fn` writes.
+    pub fn read(&self, addr: u32, width: MemWidth) -> Option<u64> {
+        let len = width.bits() as usize / 8;
+        let start = addr.checked_sub(self.base)? as usize;
+        let bytes = self.bytes.get(start..start.checked_add(len)?)?;
+        let mut le = [0u8; 8];
+        le[..len].copy_from_slice(bytes);
+        (addr % (len as u32) == 0).then_some(u64::from_le_bytes(le))
     }
 
     /// `len` bytes of allocation `id` from `offset`, each pointer among them replaced by the
@@ -218,5 +243,19 @@ impl StaticData {
             ret_ty: IntTy::U32,
             blocks,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_checks_address_alignment_not_just_offset() {
+        let data = StaticData::holding(3, &[1, 2, 3, 4]);
+        assert_eq!(data.read(3, MemWidth::Word), None);
+        assert_eq!(data.read(5, MemWidth::Half), None);
+        assert_eq!(data.read(4, MemWidth::Half), Some(0x0302));
+        assert_eq!(data.read(3, MemWidth::Byte), Some(1));
     }
 }

@@ -2569,6 +2569,28 @@ fn entry(i: usize) -> u32 {
     let (m, _) = compile_inline_rust_with_env(private_static_src, "2", &[], &[]).unwrap();
     assert_eq!(eval_fn(&m, "entry", &[0]).0, 20);
     assert_eq!(eval_fn(&m, "entry", &[1]).0, 30);
+
+    let mixed_static_src = r#"#![no_std]
+static TABLE: [u32; 2] = [10, 20];
+pub fn uses_table(i: usize) -> u32 {
+    TABLE[0].wrapping_add(TABLE[i])
+}
+pub fn table_addr() -> usize {
+    TABLE.as_ptr() as usize
+}
+pub fn raw_only_at_base() -> u32 {
+    unsafe { *(20480 as *const u32) }
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(mixed_static_src, "2", &[], &[]).unwrap();
+    assert_eq!(eval_fn(&m, "uses_table", &[1]).0, 30);
+    let (addr_of_table, _) = eval_fn(&m, "table_addr", &[]);
+    assert_eq!(addr_of_table, 20480, "expected TABLE at stack_top (20480)");
+    assert_eq!(
+        eval_fn(&m, "raw_only_at_base", &[]).0,
+        0,
+        "function that does not reach static data must not fold static data loads"
+    );
 }
 
 #[test]
@@ -2806,3 +2828,4 @@ pub fn call_ext_wrap(a: u32, b: u32) -> u32 {
     assert_eq!(eval_fn(&m, "call_ext_read", &[41]).0, 46);
     assert_eq!(eval_fn(&m, "call_ext_wrap", &[1, 2]).0, 13);
 }
+

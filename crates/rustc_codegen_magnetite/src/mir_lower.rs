@@ -76,7 +76,10 @@
 //!   (`indirect`). A cast from one trait object to another is not supported.
 //! - String literals, promoted constants and statics that cannot change: they are in linear
 //!   memory above the stack, written at each call of a public function that can reach them
-//!   (`data`). So is a local in memory that is one constant and that nothing writes.
+//!   (`data`). So is a local in memory that is one constant and that nothing writes. A
+//!   load of them at an address that is one constant is the constant they hold (`known`),
+//!   and a module left with no load at all, in memory the caller did not give it, stores
+//!   nothing (`prune`).
 //! - Any unsupported construct (floats, 128-bit integers, statics that can change, heap
 //!   allocation, unwinding, FFI calls, functions of `core` whose MIR is not shipped, etc.)
 //!   fails compilation cleanly with a descriptive diagnostic rather than silently
@@ -965,6 +968,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     let mut func_names = Vec::with_capacity(fns.len());
     let mut func_param_types = Vec::with_capacity(fns.len());
     let mut func_ret_types = Vec::with_capacity(fns.len());
+    let mut can_read_data: Vec<bool> = Vec::with_capacity(fns.len());
     let mut uses_linear_mem = !data.is_empty();
     let named = fns.iter().map(|(name, _, _)| name.clone());
     let mut stack: Vec<frame::StackInfo> = Vec::with_capacity(fns.len());
@@ -976,7 +980,13 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         func_param_types.push(lowered_fn.param_tys);
         func_ret_types.push(lowered_fn.ret_ty);
     };
-    for (lowered_fn, name) in lowered.into_iter().zip(named) {
+    for (idx, (lowered_fn, name)) in lowered.into_iter().zip(named).enumerate() {
+        let origin = wrapped
+            .get(idx)
+            .copied()
+            .flatten()
+            .map_or(idx, |inner| inner as usize);
+        can_read_data.push(reaches_data[origin]);
         push(name, lowered_fn.expect("every function lowered"));
     }
     // Of the generated functions, those that call through a pointer take the stack
@@ -992,6 +1002,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
             ..Default::default()
         });
     }
+    can_read_data.extend(std::iter::repeat_n(false, helper_functions.len()));
     functions.extend(helper_functions);
     func_names.extend(helper_names);
     func_param_types.extend(helper_params);
@@ -1003,6 +1014,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         func_ret_types.push(init.ret_ty);
         functions.push(init);
         stack.push(frame::StackInfo::default());
+        can_read_data.push(false);
     }
     for (name, body) in moved {
         functions.push(body.func);
@@ -1010,6 +1022,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         func_names.push(name);
         func_param_types.push(body.param_tys);
         func_ret_types.push(body.ret_ty);
+        can_read_data.push(true);
     }
 
     // A function seen from outside the module stays, whatever becomes of the calls of it.
@@ -1024,6 +1037,7 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
         let named = |name: &String| crate::arith_helpers::named(name.as_bytes());
         names.iter().map(named).collect()
     };
+    let no_data = StaticData::new(0);
     // The arithmetic helpers stay calls until the constants that reach them are known: a
     // call one settles is then no call (`helper`), and the others take the body in after.
     for helpers_too in [false, true] {
@@ -1040,6 +1054,8 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
             &mut func_param_types,
             &mut func_ret_types,
         );
+        let mut gone = dropped.iter();
+        can_read_data.retain(|_| !*gone.next().unwrap());
         if !helpers_too {
             // What counts a loop's rounds may be in the frame until the frame pass has it
             // in a value, and an array stays in the frame until the loop over it is
@@ -1047,13 +1063,16 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
             for _ in 0..UNROLL_ROUNDS {
                 let mut written = false;
                 let helpers = helpers_of(&func_names);
-                for (f, info) in functions.iter_mut().zip(&mut stack) {
+                for ((f, info), &reads_data) in
+                    functions.iter_mut().zip(&mut stack).zip(&can_read_data)
+                {
+                    let fn_data = if reads_data { &data } else { &no_data };
                     // A loop is written out where one way leads into it: the branches
                     // before it that can only go one way go first.
                     let sps: Vec<u32> = info.root.iter().chain(&info.taken).copied().collect();
                     prune::drop_unread_with_stack(f, info);
                     for _ in 0..KNOWN_ROUNDS {
-                        if !known::settle(f, &helpers, &sps) {
+                        if !known::settle(f, &helpers, &sps, fn_data) {
                             break;
                         }
                         prune::drop_unread_with_stack(f, info);
@@ -1068,11 +1087,12 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
             }
         }
         let helpers = helpers_of(&func_names);
-        for f in &mut functions {
+        for (f, &reads_data) in functions.iter_mut().zip(&can_read_data) {
+            let fn_data = if reads_data { &data } else { &no_data };
             prune::drop_unread(f);
             // A branch that went leaves less to know against in the blocks after it.
             for _ in 0..KNOWN_ROUNDS {
-                if !known::settle(f, &helpers, &[]) {
+                if !known::settle(f, &helpers, &[], fn_data) {
                     break;
                 }
                 prune::drop_unread(f);
@@ -1095,6 +1115,22 @@ fn lower_crate<'tcx>(tcx: TyCtxt<'tcx>) -> Result<LoweredCrate, String> {
     }
     let traps = |f: &FunctionV2| f.blocks.iter().any(|b| matches!(b.term, TermV2::Trap));
     let uses_trap = functions.iter().any(traps);
+
+    let any_entry_returns_ptr = (0..own_fns).filter(|&idx| is_entry(idx)).any(|idx| {
+        let instance = fns[idx].2;
+        let ret_ty = mono_in(
+            tcx,
+            instance,
+            tcx.instance_mir(instance.def).local_decls[RETURN_PLACE].ty,
+        );
+        ty_contains_ptr(tcx, ret_ty)
+    });
+
+    // Memory the caller gave may be read by the caller, and a returned pointer may expose
+    // static data outside the module.
+    if caller_mem.is_none() && !data.is_empty() && !any_entry_returns_ptr {
+        prune::drop_stores_never_loaded(&mut functions, (data.base(), data.end()));
+    }
 
     // A module whose code reads and writes no memory is given none, and its functions then
     // neither take nor keep the memory's base.
@@ -1351,6 +1387,36 @@ enum RecognizedIntrinsic {
     PtrWrite,
     PtrWrappingAdd,
     PtrWrappingSub,
+}
+
+fn ty_contains_ptr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    fn visit<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, seen: &mut HashSet<Ty<'tcx>>) -> bool {
+        if !seen.insert(ty) {
+            return false;
+        }
+        let typing_env = ty::TypingEnv::fully_monomorphized();
+        match *ty.kind() {
+            TyKind::RawPtr(..) | TyKind::Ref(..) => true,
+            TyKind::Array(elem, _) | TyKind::Slice(elem) | TyKind::Pat(elem, _) => {
+                visit(tcx, elem, seen)
+            }
+            TyKind::Tuple(fields) => fields.iter().any(|f| visit(tcx, f, seen)),
+            TyKind::Closure(_, args) => args
+                .as_closure()
+                .upvar_tys()
+                .iter()
+                .any(|f| visit(tcx, f, seen)),
+            TyKind::Adt(def, args) => def.all_fields().any(|f| {
+                visit(
+                    tcx,
+                    tcx.normalize_erasing_regions(typing_env, f.ty(tcx, args)),
+                    seen,
+                )
+            }),
+            _ => false,
+        }
+    }
+    visit(tcx, ty, &mut HashSet::new())
 }
 
 fn recognize_core_call<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Option<RecognizedIntrinsic> {
