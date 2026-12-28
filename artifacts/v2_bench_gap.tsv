@@ -214,7 +214,7 @@ insns	muldiv::dot_u32	aarch64	llvm-O2	198617
 insns	muldiv::dot_u32	aarch64	magnetite	371655
 insns	muldiv::dot_u32	rv32i	llvm-O0	532668
 insns	muldiv::dot_u32	rv32i	llvm-O2	228053
-insns	muldiv::dot_u32	rv32i	magnetite	332217
+insns	muldiv::dot_u32	rv32i	magnetite	302782
 insns	muldiv::fnv1a	aarch64	cranelift-none	28007
 insns	muldiv::fnv1a	aarch64	cranelift-speed	30007
 insns	muldiv::fnv1a	aarch64	llvm-O0	88032
@@ -238,7 +238,7 @@ insns	muldiv::horner_i32	aarch64	llvm-O2	45999
 insns	muldiv::horner_i32	aarch64	magnetite	96022
 insns	muldiv::horner_i32	rv32i	llvm-O0	180017
 insns	muldiv::horner_i32	rv32i	llvm-O2	49999
-insns	muldiv::horner_i32	rv32i	magnetite	78020
+insns	muldiv::horner_i32	rv32i	magnetite	76021
 insns	muldiv::lcg	aarch64	cranelift-none	373933
 insns	muldiv::lcg	aarch64	cranelift-speed	411924
 insns	muldiv::lcg	aarch64	llvm-O0	791882
@@ -246,7 +246,7 @@ insns	muldiv::lcg	aarch64	llvm-O2	277954
 insns	muldiv::lcg	aarch64	magnetite	527910
 insns	muldiv::lcg	rv32i	llvm-O0	705906
 insns	muldiv::lcg	rv32i	llvm-O2	317945
-insns	muldiv::lcg	rv32i	magnetite	471916
+insns	muldiv::lcg	rv32i	magnetite	431925
 size	alu	aarch64	cranelift-none	1048
 size	alu	aarch64	cranelift-speed	1012
 size	alu	aarch64	llvm-O0	3388
@@ -278,4 +278,4 @@ size	muldiv	aarch64	llvm-O2	988
 size	muldiv	aarch64	magnetite	1376
 size	muldiv	rv32i	llvm-O0	2564
 size	muldiv	rv32i	llvm-O2	1016
-size	muldiv	rv32i	magnetite	1172
+size	muldiv	rv32i	magnetite	1168
