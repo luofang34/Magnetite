@@ -140,6 +140,23 @@ pub fn run_counting(
         .map(|(result, _)| result)
 }
 
+/// `run`, and the instructions executed in each straight run of the image's code, by the
+/// address the run starts at.
+pub fn run_by_block(
+    image: &Image,
+    func: usize,
+    arg_tys: &[IntTy],
+    ret_ty: IntTy,
+    args: &[u64],
+    init_mem: &[u8],
+) -> Result<(RunResult, BTreeMap<u64, u64>), RunError> {
+    let counter = Counter::Blocks;
+    let profile = Some(BTreeMap::new());
+    run_on_unicorn(
+        image, func, arg_tys, ret_ty, args, init_mem, counter, profile,
+    )
+}
+
 /// `run`, and the instructions executed in each function of the image: `entries[i]` up to
 /// the next entry above it.
 pub fn run_profiled(
@@ -150,16 +167,7 @@ pub fn run_profiled(
     args: &[u64],
     init_mem: &[u8],
 ) -> Result<(RunResult, Vec<u64>), RunError> {
-    let (result, blocks) = run_on_unicorn(
-        image,
-        func,
-        arg_tys,
-        ret_ty,
-        args,
-        init_mem,
-        Counter::Blocks,
-        Some(BTreeMap::new()),
-    )?;
+    let (result, blocks) = run_by_block(image, func, arg_tys, ret_ty, args, init_mem)?;
     let mut starts: Vec<(u64, usize)> = image.entries.iter().copied().zip(0..).collect();
     starts.sort_unstable();
     let mut per_func = vec![0u64; image.entries.len()];

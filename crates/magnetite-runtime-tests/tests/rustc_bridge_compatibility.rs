@@ -2466,6 +2466,12 @@ pub fn scratch_overflow_caller(x: u64) -> u64 {
     let _ = scratch_inner(Src { a: 0x1111_1111, b: 0x2222_2222, c: 0xDEAD_BEEF_CAFE_BABE });
     guard[0]
 }
+
+pub fn distinct_const_locals() -> u32 {
+    let a = [1u32, 2, 3, 4];
+    let b = [1u32, 2, 3, 4];
+    core::ptr::eq(&a, &b) as u32
+}
 "#;
     let (m, _) = compile_inline_rust_with_env(transmute_src, "0", &[], &[]).unwrap();
     assert_eq!(eval_fn(&m, "niche_transmute_none", &[]).0, 2);
@@ -2475,6 +2481,7 @@ pub fn scratch_overflow_caller(x: u64) -> u64 {
         eval_fn(&m, "scratch_overflow_caller", &[0x1234_5678_9ABC_DEF0]).0,
         0x1234_5678_9ABC_DEF0
     );
+    assert_eq!(eval_fn(&m, "distinct_const_locals", &[]).0, 0);
 }
 
 #[test]
@@ -2517,6 +2524,22 @@ pub fn bad_align() -> usize {
     assert!(
         compile_inline_rust_with_env(align_src, "2", &[], &[]).is_err(),
         "align_of_val on &dyn Trait must be rejected"
+    );
+
+    let drop_dyn_src = r#"#![no_std]
+trait T { fn dummy(&self) -> u32; }
+struct D;
+impl Drop for D { fn drop(&mut self) {} }
+impl T for D { fn dummy(&self) -> u32 { 0 } }
+pub fn bad_drop() {
+    let mut d = core::mem::ManuallyDrop::new(D);
+    let p: *mut dyn T = &mut *d;
+    unsafe { core::ptr::drop_in_place(p); }
+}
+"#;
+    assert!(
+        compile_inline_rust_with_env(drop_dyn_src, "2", &[], &[]).is_err(),
+        "drop_in_place::<dyn Trait> must be rejected"
     );
 
     let packed_src = r#"#![no_std]

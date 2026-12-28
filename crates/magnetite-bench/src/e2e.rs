@@ -178,6 +178,60 @@ pub fn measure_e2e(work: &Path, filter: &str) -> Result<Vec<Row>, String> {
     Ok(rows.into_iter().flatten().collect())
 }
 
+/// Straight runs of code a `--hot` table lists for a probe.
+const HOT_BLOCKS: usize = 16;
+
+/// The straight runs of code that execute the most instructions in each probe named like
+/// `filter` under Magnetite, over the inputs the probe returns on: the function, the offset
+/// of the run in the function, and the share of the probe's instructions spent in it.
+pub fn hot_blocks(work: &Path, filter: &str) -> Result<String, String> {
+    std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
+    let mut out = String::from("probe\tfunction\toffset\tinsns\tshare\n");
+    for name in probe_names().into_iter().filter(|n| n.contains(filter)) {
+        let source = std::fs::read_to_string(probes_dir().join(format!("{name}.rs")))
+            .map_err(|e| e.to_string())?;
+        let src = work.join(format!("{name}.rs"));
+        std::fs::write(&src, format!("#![no_std]\n{source}")).map_err(|e| e.to_string())?;
+        let Ok(m) = lower_source(&src, 0, false, work) else {
+            continue;
+        };
+        let func = func_index(&m, "probe");
+        let mem = vec![0u8; m.mem_size as usize];
+        let image = magnetite(&m, Target::Rv32i)?.image;
+        let mut per_block: std::collections::BTreeMap<u64, u64> = Default::default();
+        for x in inputs() {
+            let args = [u64::from(x)];
+            match exec::run_by_block(&image, func, &[IntTy::U32], IntTy::U32, &args, &mem) {
+                Ok((_, blocks)) => {
+                    for (pc, insns) in blocks {
+                        *per_block.entry(pc).or_default() += insns;
+                    }
+                }
+                Err(RunError::Trapped) => {}
+                Err(RunError::Failed(e)) => return Err(format!("{name} on {x}: {e}")),
+            }
+        }
+        let total: u64 = per_block.values().sum();
+        let mut starts: Vec<(u64, usize)> = image.entries.iter().copied().zip(0..).collect();
+        starts.sort_unstable();
+        let mut hot: Vec<(u64, u64)> = per_block.into_iter().map(|(pc, n)| (n, pc)).collect();
+        hot.sort_by(|a, b| b.cmp(a));
+        for (insns, pc) in hot.into_iter().take(HOT_BLOCKS) {
+            let after = starts.partition_point(|&(start, _)| start <= pc);
+            let Some(&(start, f)) = after.checked_sub(1).and_then(|i| starts.get(i)) else {
+                continue;
+            };
+            let function = String::from_utf8_lossy(&m.functions[f].name);
+            let share = 100.0 * insns as f64 / total.max(1) as f64;
+            let offset = pc - start;
+            out.push_str(&format!(
+                "{name}\t{function}\t0x{offset:x}\t{insns}\t{share:.1}%\n"
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// Where the instructions of each probe named like `filter` go under Magnetite: one line per
 /// `MiniIR v2` function, over the inputs the probe returns on.
 pub fn profile_probes(work: &Path, filter: &str) -> Result<String, String> {

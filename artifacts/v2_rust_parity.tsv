@@ -5,6 +5,26 @@ abs_neg	off	ok
 abs_neg	on	ok
 aggregate_loop_state	off	ok
 aggregate_loop_state	on	ok
+app_base64	off	ok
+app_base64	on	ok
+app_bit_tricks	off	ok
+app_bit_tricks	on	ok
+app_crc32_table	off	ok
+app_crc32_table	on	ok
+app_fir_filter	off	ok
+app_fir_filter	on	ok
+app_matrix	off	ok
+app_matrix	on	ok
+app_ring_buffer	off	ok
+app_ring_buffer	on	ok
+app_sha256_block	off	ok
+app_sha256_block	on	ok
+app_siphash	off	ok
+app_siphash	on	ok
+app_sort_search	off	ok
+app_sort_search	on	ok
+app_tokenizer	off	ok
+app_tokenizer	on	ok
 arg_in_memory	off	ok
 arg_in_memory	on	ok
 array_2d	off	ok
@@ -15,8 +35,8 @@ array_by_value	off	ok
 array_by_value	on	ok
 array_copy	off	ok
 array_copy	on	ok
-array_into_iter	off	unsupported: signature local _1: unsupported MIR type for MiniIR v2: &mut core::array::iter::iter_inner::Poly
-array_into_iter	on	unsupported: signature local _1: unsupported MIR type for MiniIR v2: &mut core::array::iter::iter_inner::Poly
+array_into_iter	off	ok
+array_into_iter	on	ok
 array_iter_loop	off	ok
 array_iter_loop	on	ok
 array_local	off	ok
@@ -61,6 +81,8 @@ cmp_ordering	off	ok
 cmp_ordering	on	ok
 const_aggregates	off	ok
 const_aggregates	on	ok
+const_local_table	off	ok
+const_local_table	on	ok
 div_const_signed	off	ok
 div_const_signed	on	ok
 div_const_unsigned	off	ok
@@ -69,6 +91,10 @@ div_rem_64	off	ok
 div_rem_64	on	ok
 diverging_local_fn	off	ok
 diverging_local_fn	on	ok
+drop_impl	off	ok
+drop_impl	on	ok
+dst_struct	off	ok
+dst_struct	on	ok
 dyn_closures	off	ok
 dyn_closures	on	ok
 dyn_in_static	off	ok
@@ -89,6 +115,8 @@ dyn_wide_results	off	ok
 dyn_wide_results	on	ok
 early_return_match	off	ok
 early_return_match	on	ok
+enum_array_niche	off	ok
+enum_array_niche	on	ok
 enum_bool_overlap	off	ok
 enum_bool_overlap	on	ok
 enum_c_like	off	ok
@@ -99,6 +127,8 @@ enum_negative_discr	off	ok
 enum_negative_discr	on	ok
 enum_payload	off	ok
 enum_payload	on	ok
+enum_with_array	off	ok
+enum_with_array	on	ok
 explicit_panic	off	ok
 explicit_panic	on	ok
 f32_arith	off	unsupported: unsupported MIR rvalue `move _4 as f32 (IntToFloat)` for a `f32`
@@ -151,6 +181,8 @@ many_args	off	ok
 many_args	on	ok
 match_int	off	ok
 match_int	on	ok
+maybe_uninit	off	ok
+maybe_uninit	on	ok
 mem_swap	off	ok
 mem_swap	on	ok
 min_max	off	ok
@@ -271,6 +303,8 @@ tuple_return	off	ok
 tuple_return	on	ok
 u128_arith	off	unsupported: unsupported MIR rvalue `copy _1 as u128 (IntToInt)` for a `u128`
 u128_arith	on	unsupported: unsupported MIR rvalue `copy _1 as u128 (IntToInt)` for a `u128`
+union_fields	off	ok
+union_fields	on	ok
 unreachable_arm	off	ok
 unreachable_arm	on	ok
 while_loop	off	ok
