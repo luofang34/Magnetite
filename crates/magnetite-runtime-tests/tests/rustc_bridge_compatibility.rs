@@ -1773,12 +1773,13 @@ fn rustc_bridge_lowers_mir_assert_to_verified_trap_on_sail_and_rrs() {
         assert_dual_engine_trap(&fx, "shift_with_assert_u32", &[1, 33], &[]);
     }
 
-    // 2. `pure_arith_loops.rs` at opt-level 0 with `-C overflow-checks=on`: compiles cleanly with
-    //    `feature_flags = MINI_IR_V2_FEATURE_TRAP`. Note: `rotl_mix_u64(1, 2, 0)` does NOT trap
-    //    because `(64 - 0) & 63 == 0`.
+    // 2. `pure_arith_loops.rs` at opt-level 0 with `-C overflow-checks=on`: compiles cleanly.
+    //    Its only `Assert`s guard shifts by a constant or by an amount masked below the width,
+    //    which the bridge settles, so no trap is left. Note: `rotl_mix_u64(1, 2, 0)` does NOT
+    //    trap because `(64 - 0) & 63 == 0`.
     {
         let fx = compile_rust_fixture_with_flags("pure_arith_loops.rs", "0", true);
-        assert_eq!(fx.feature_flags, MINI_IR_V2_FEATURE_TRAP);
+        assert_eq!(fx.feature_flags, 0);
         assert_dual_engine_eq(
             &fx,
             "rotl_mix_u64",

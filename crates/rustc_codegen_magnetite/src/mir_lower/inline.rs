@@ -26,7 +26,7 @@ const MAX_CARRIED: usize = 6;
 const MAX_GROWN: usize = 4096;
 
 /// `instr` with `map` applied to every value it names.
-fn map_instr(instr: &InstrV2, map: &impl Fn(u32) -> u32) -> InstrV2 {
+pub(super) fn map_instr(instr: &InstrV2, map: &impl Fn(u32) -> u32) -> InstrV2 {
     let mut instr = instr.clone();
     match &mut instr {
         InstrV2::Const { dst, .. } => *dst = map(*dst),
@@ -54,7 +54,11 @@ fn map_instr(instr: &InstrV2, map: &impl Fn(u32) -> u32) -> InstrV2 {
 }
 
 /// `term` with `map` applied to every value it names and `block` to every block.
-fn map_term(term: &TermV2, map: &impl Fn(u32) -> u32, block: &impl Fn(u32) -> u32) -> TermV2 {
+pub(super) fn map_term(
+    term: &TermV2,
+    map: &impl Fn(u32) -> u32,
+    block: &impl Fn(u32) -> u32,
+) -> TermV2 {
     let mut term = term.clone();
     match &mut term {
         TermV2::Jump { target, args } => {
@@ -96,7 +100,7 @@ fn defined(instr: &InstrV2) -> Option<u32> {
 }
 
 /// The values `instr` reads.
-fn read_by(instr: &InstrV2) -> Vec<u32> {
+pub(super) fn read_by(instr: &InstrV2) -> Vec<u32> {
     match instr {
         InstrV2::Const { .. } => Vec::new(),
         InstrV2::Copy { src, .. } | InstrV2::Cast { src, .. } | InstrV2::Load { addr: src, .. } => {
@@ -109,7 +113,7 @@ fn read_by(instr: &InstrV2) -> Vec<u32> {
 }
 
 /// The values `term` reads.
-fn read_at_end(term: &TermV2) -> Vec<u32> {
+pub(super) fn read_at_end(term: &TermV2) -> Vec<u32> {
     match term {
         TermV2::Jump { args, .. } => args.clone(),
         TermV2::BrIf {
@@ -127,7 +131,7 @@ fn read_at_end(term: &TermV2) -> Vec<u32> {
 }
 
 /// The blocks `term` goes on to.
-fn targets(term: &TermV2) -> Vec<u32> {
+pub(super) fn targets(term: &TermV2) -> Vec<u32> {
     match term {
         TermV2::Jump { target, .. } => vec![*target],
         TermV2::BrIf {
@@ -141,7 +145,7 @@ fn targets(term: &TermV2) -> Vec<u32> {
 
 /// Joins every block to the only block that jumps to it, and drops the blocks nothing
 /// reaches: the body of a function is then as few blocks as its branches need.
-fn join_blocks(f: &mut FunctionV2, info: &mut StackInfo) {
+pub(super) fn join_blocks(f: &mut FunctionV2, info: &mut StackInfo) {
     let count = f.blocks.len();
     // Which blocks the entry reaches, and how many of their ends go to each block.
     let survey = |f: &FunctionV2| {
