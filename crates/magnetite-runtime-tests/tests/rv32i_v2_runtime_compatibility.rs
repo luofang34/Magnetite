@@ -15,9 +15,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use magnetite_ir_v2::{
-    eval_v2_module, BinOpV2, BlockV2, CastOp, FunctionV2, InstrV2, IntTy, MemWidth, ModuleV2,
-    TermV2, MINI_IR_V2_VERSION,
+    eval_v2_module, validate_v2_module, BinOpV2, BlockV2, CastOp, FunctionV2, InstrV2, IntTy,
+    MemWidth, ModuleV2, TermV2, MINI_IR_V2_VERSION,
 };
+use magnetite_runtime_tests::random_ir::{random_module, Limits, Rng};
 use magnetite_v2_opt::{compile_v2_baseline, compile_v2_verified, VerifiedRv32iV2Artifact};
 use riscv_decode::Instruction as DecodedInstr;
 use rrs_lib::instruction_executor::InstructionExecutor;
@@ -588,6 +589,50 @@ fn cross_check_v2(
     assert_eq!(rrs_mem, expected.mem, "rrs-lib linear memory mismatch");
     assert_eq!(sail_mem, expected.mem, "Sail RISC-V linear memory mismatch");
     (art, rrs_steps)
+}
+
+/// Random programs: both gates accept the optimizing and the baseline generator's output, and
+/// the validated code computes what the reference evaluator computes. Every 60th program also
+/// runs on Sail.
+#[test]
+fn random_programs_validate_and_match_reference() {
+    for seed in 0..600u64 {
+        let mut rng = Rng::new(seed);
+        let mem = seed % 2 == 0;
+        let lim = Limits {
+            mem,
+            // A 64-bit argument takes two of the eight argument registers.
+            max_params: if mem { 3 } else { 4 },
+            max_forwarded: [4, 12, 40][(seed % 3) as usize],
+        };
+        let (m, param_tys) = random_module(&mut rng, lim);
+        assert!(validate_v2_module(&m), "seed {seed}: invalid random module");
+        let init_mem: Vec<u8> = (0..m.mem_size).map(|_| rng.next() as u8).collect();
+        let entry = m.entry_func as usize;
+        let builds = [
+            ("optimized", compile_v2_verified(&m)),
+            ("baseline", compile_v2_baseline(&m)),
+        ]
+        .map(|(kind, r)| r.unwrap_or_else(|e| panic!("seed {seed}: {kind} build failed: {e:?}")));
+        for _ in 0..2 {
+            let args: Vec<u64> = param_tys
+                .iter()
+                .map(|&t| magnetite_ir_v2::mask_val(t, rng.interesting()))
+                .collect();
+            let expected = eval_v2_module(&m, m.entry_func, &args, &init_mem, 200_000)
+                .unwrap_or_else(|e| panic!("seed {seed}: reference evaluator failed: {e:?}"));
+            for art in &builds {
+                let (val, mem_out, _) = run_v2_on_rrs(&m, art, entry, &args, &init_mem);
+                assert_eq!(val, expected.value, "seed {seed} {args:?}: rrs-lib return value");
+                assert_eq!(mem_out, expected.mem, "seed {seed} {args:?}: rrs-lib linear memory");
+            }
+            if seed % 60 == 0 {
+                let (val, mem_out) = run_v2_on_sail(&m, &builds[0], entry, &args, &init_mem);
+                assert_eq!(val, expected.value, "seed {seed} {args:?}: Sail return value");
+                assert_eq!(mem_out, expected.mem, "seed {seed} {args:?}: Sail linear memory");
+            }
+        }
+    }
 }
 
 #[test]
