@@ -2336,6 +2336,58 @@ fn eval_fn(m: &magnetite_ir_v2::ModuleV2, name: &str, args: &[u64]) -> (u64, Vec
 }
 
 #[test]
+fn rustc_bridge_store_only_and_private_static_entry() {
+    let set_val_src = r#"#![no_std]
+pub fn set_val(out: &mut u32, val: u32) {
+    *out = val;
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(set_val_src, "2", &[], &[]).unwrap();
+    assert!(m.mem_size >= 4, "store-only function must keep linear memory");
+    let (_, mem) = eval_fn(&m, "set_val", &[16, 0x1234_5678]);
+    assert_eq!(u32::from_le_bytes(mem[16..20].try_into().unwrap()), 0x1234_5678);
+
+    let ret_mem_src = r#"#![no_std]
+pub fn make_triple(a: u32, b: u32, c: u32) -> (u32, u32, u32) {
+    (a, b, c)
+}
+pub fn make_arr(x: u32) -> [u32; 4] {
+    [x, x, x, x]
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(ret_mem_src, "2", &[], &[]).unwrap();
+    assert!(m.mem_size >= 16, "aggregate-returning functions must keep linear memory");
+    let (_, mem_t) = eval_fn(&m, "make_triple", &[32, 11, 22, 33]);
+    assert_eq!(u32::from_le_bytes(mem_t[32..36].try_into().unwrap()), 11);
+    assert_eq!(u32::from_le_bytes(mem_t[40..44].try_into().unwrap()), 22);
+    assert_eq!(u32::from_le_bytes(mem_t[48..52].try_into().unwrap()), 33);
+    let (_, mem_a) = eval_fn(&m, "make_arr", &[64, 77]);
+    assert_eq!(u32::from_le_bytes(mem_a[76..80].try_into().unwrap()), 77);
+
+    let static_ref_src = r#"#![no_std]
+static S: u32 = 0x1234_5678;
+pub fn get_static() -> &'static u32 {
+    &S
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(static_ref_src, "2", &[], &[]).unwrap();
+    assert!(m.mem_size > 0);
+    let (ptr, mem_s) = eval_fn(&m, "get_static", &[]);
+    let p = ptr as usize;
+    assert_eq!(u32::from_le_bytes(mem_s[p..p + 4].try_into().unwrap()), 0x1234_5678);
+
+    let private_static_src = r#"#![no_std]
+static TABLE: [u32; 2] = [10, 20];
+fn entry(i: usize) -> u32 {
+    TABLE[0].wrapping_add(TABLE[i])
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(private_static_src, "2", &[], &[]).unwrap();
+    assert_eq!(eval_fn(&m, "entry", &[0]).0, 20);
+    assert_eq!(eval_fn(&m, "entry", &[1]).0, 30);
+}
+
+#[test]
 fn rustc_bridge_memory_ret_aliasing_and_transmute_and_locals() {
     let alias_src = r#"#![no_std]
 #[inline(never)]
@@ -2373,6 +2425,28 @@ pub fn alias_val() -> u32 {
     assert_eq!(eval_fn(&m, "alias_val", &[]).0, 3412);
 
     let transmute_src = r#"#![no_std]
+use core::num::NonZeroU8;
+
+pub fn niche_transmute_none() -> u8 {
+    let x: Option<bool> = None;
+    let y: Option<NonZeroU8> = unsafe { core::mem::transmute(x) };
+    match y {
+        Some(v) => v.get(),
+        None => 0,
+    }
+}
+
+pub fn niche_transmute_reversed(flag: u32) -> u32 {
+    enum A { None, Some(core::num::NonZeroU32) }
+    enum B { Some(core::num::NonZeroU32), None }
+    let a = if flag == 0 { A::None } else { A::Some(core::num::NonZeroU32::new(7).unwrap()) };
+    let b: B = unsafe { core::mem::transmute(a) };
+    match b {
+        B::Some(v) => v.get(),
+        B::None => 99,
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct Src { a: u32, b: u32, c: u64 }
@@ -2394,6 +2468,9 @@ pub fn scratch_overflow_caller(x: u64) -> u64 {
 }
 "#;
     let (m, _) = compile_inline_rust_with_env(transmute_src, "0", &[], &[]).unwrap();
+    assert_eq!(eval_fn(&m, "niche_transmute_none", &[]).0, 2);
+    assert_eq!(eval_fn(&m, "niche_transmute_reversed", &[0]).0, 99);
+    assert_eq!(eval_fn(&m, "niche_transmute_reversed", &[1]).0, 7);
     assert_eq!(
         eval_fn(&m, "scratch_overflow_caller", &[0x1234_5678_9ABC_DEF0]).0,
         0x1234_5678_9ABC_DEF0

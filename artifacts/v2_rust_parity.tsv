@@ -1,6 +1,6 @@
 probe	overflow_checks	magnetite
-abs_diff_pow2	off	unsupported: unsupported MIR rvalue `copy _8 as core::option::Option<core::num::NonZero<u32>> (Transmute)`: e
-abs_diff_pow2	on	unsupported: unsupported MIR rvalue `copy _8 as core::option::Option<core::num::NonZero<u32>> (Transmute)`: e
+abs_diff_pow2	off	ok
+abs_diff_pow2	on	ok
 abs_neg	off	ok
 abs_neg	on	ok
 aggregate_loop_state	off	ok
@@ -61,6 +61,8 @@ dyn_trait	off	unsupported: unsupported MIR rvalue `const probe::promoted[0] as &
 dyn_trait	on	unsupported: unsupported MIR rvalue `const probe::promoted[0] as &dyn F (PointerCoercion(Unsize, Implicit))` 
 early_return_match	off	ok
 early_return_match	on	ok
+enum_bool_overlap	off	ok
+enum_bool_overlap	on	ok
 enum_c_like	off	ok
 enum_c_like	on	ok
 enum_in_memory	off	ok
@@ -105,12 +107,26 @@ mut_ref_local	off	ok
 mut_ref_local	on	ok
 narrow_casts	off	ok
 narrow_casts	on	ok
+nested_option_bool	off	ok
+nested_option_bool	on	ok
 nested_struct	off	ok
 nested_struct	on	ok
+niche_enums_in_memory	off	ok
+niche_enums_in_memory	on	ok
+niche_multi_variant	off	ok
+niche_multi_variant	on	ok
+niche_through_calls	off	ok
+niche_through_calls	on	ok
+option_char_array	off	ok
+option_char_array	on	ok
 option_combinators	off	ok
 option_combinators	on	ok
 option_nested	off	ok
 option_nested	on	ok
+option_nonzero_array	off	ok
+option_nonzero_array	on	ok
+option_ref_static	off	ok
+option_ref_static	on	ok
 option_take	off	ok
 option_take	on	ok
 option_u32	off	ok
@@ -119,8 +135,8 @@ option_unwrap	off	ok
 option_unwrap	on	ok
 overflowing_add	off	ok
 overflowing_add	on	ok
-pow	off	unsupported: unsupported MIR rvalue `copy _1 as core::option::Option<core::num::NonZero<u32>> (Transmute)`: e
-pow	on	unsupported: unsupported MIR rvalue `copy _1 as core::option::Option<core::num::NonZero<u32>> (Transmute)`: e
+pow	off	ok
+pow	on	ok
 recursion	off	ok
 recursion	on	ok
 ref_param	off	ok
@@ -157,10 +173,18 @@ stack_args	off	ok
 stack_args	on	ok
 stack_recursion	off	ok
 stack_recursion	on	ok
-static_table	off	unsupported: pointer constant `const {alloc1: &[u32; 4]}` needs static data in linear memory
-static_table	on	unsupported: pointer constant `const {alloc1: &[u32; 4]}` needs static data in linear memory
-str_len	off	unsupported: pointer constant `const "even"` needs static data in linear memory
-str_len	on	unsupported: pointer constant `const "even"` needs static data in linear memory
+static_large_table	off	ok
+static_large_table	on	ok
+static_mut_counter	off	unsupported: static `SCRATCH` can change, which needs memory kept between calls
+static_mut_counter	on	unsupported: static `SCRATCH` can change, which needs memory kept between calls
+static_strings	off	ok
+static_strings	on	ok
+static_struct_refs	off	ok
+static_struct_refs	on	ok
+static_table	off	ok
+static_table	on	ok
+str_len	off	ok
+str_len	on	ok
 struct_by_value	off	ok
 struct_by_value	on	ok
 struct_local	off	ok
