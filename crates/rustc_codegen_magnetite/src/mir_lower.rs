@@ -123,6 +123,8 @@ mod known;
 mod local;
 mod mem;
 mod prune;
+#[cfg(test)]
+mod random_tests;
 mod unroll;
 use data::StaticData;
 use indirect::{CallShape, Candidate, FnNumbers};
