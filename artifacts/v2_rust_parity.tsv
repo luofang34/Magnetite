@@ -87,12 +87,12 @@ i64_arith	off	ok
 i64_arith	on	ok
 iter_sum	off	ok
 iter_sum	on	ok
-large_array_copy	off	unsupported: RV32I codegen failed for `large_array_copy_off`: exceeds ILP32 a0..a7 register arguments
-large_array_copy	on	unsupported: RV32I codegen failed for `large_array_copy_on`: exceeds ILP32 a0..a7 register arguments
+large_array_copy	off	ok
+large_array_copy	on	ok
 loop_break_value	off	ok
 loop_break_value	on	ok
-many_args	off	unsupported: RV32I codegen failed for `many_args_off`: exceeds ILP32 a0..a7 register arguments
-many_args	on	unsupported: RV32I codegen failed for `many_args_on`: exceeds ILP32 a0..a7 register arguments
+many_args	off	ok
+many_args	on	ok
 match_int	off	ok
 match_int	on	ok
 mem_swap	off	ok
@@ -153,6 +153,8 @@ slice_split	off	ok
 slice_split	on	ok
 slice_swap	off	ok
 slice_swap	on	ok
+stack_args	off	ok
+stack_args	on	ok
 stack_recursion	off	ok
 stack_recursion	on	ok
 static_table	off	unsupported: pointer constant `const {alloc1: &[u32; 4]}` needs static data in linear memory

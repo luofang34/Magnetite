@@ -292,6 +292,7 @@ impl<'tcx> FramePlan<'tcx> {
         let mut callees = Vec::new();
         let mut scratch_size = 0u64;
         let mut ret_leaves = 0u64;
+        let mut out_args = 0u64;
         for &bb in &live {
             let data = &body.basic_blocks[bb];
             for (i, stmt) in data.statements.iter().enumerate() {
@@ -342,6 +343,18 @@ impl<'tcx> FramePlan<'tcx> {
                         }
                     }
                     scratch_size = scratch_size.max(const_args);
+                    // Sized as if the callee takes the stack pointer, which is not known yet.
+                    let ret_ty = mono_in(tcx, instance, destination.ty(body, tcx).ty);
+                    let fixed = 1 + u32::from(
+                        RetAbi::of_ty(tcx, ret_ty).is_ok_and(|abi| abi.takes_address()),
+                    );
+                    let tys = arg_leaf_tys(
+                        tcx,
+                        args.iter()
+                            .map(|arg| mono_in(tcx, instance, arg.node.ty(body, tcx))),
+                    );
+                    let on_stack = (tys.len() - param_leaf_count(fixed, &tys)) as u64;
+                    out_args = out_args.max(on_stack.saturating_mul(8));
                     let ret_ty = mono_in(tcx, instance, destination.ty(body, tcx).ty);
                     if let Ok(shape) = lower_shape(tcx, ret_ty) {
                         if let RetAbi::Indirect(leaves) = RetAbi::of(shape.leaves()) {
@@ -385,8 +398,9 @@ impl<'tcx> FramePlan<'tcx> {
 
         let mut mem_locals = HashMap::new();
         let max_frame = i32::MAX as u64;
-        let mut frame_overflow = false;
-        let mut frame_size = 0u64;
+        let mut frame_overflow = out_args > max_frame;
+        // The arguments callees find at their stack pointer are at the bottom of the frame.
+        let mut frame_size = out_args;
         for local in body.local_decls.indices() {
             if !used.contains(&local) {
                 continue;
