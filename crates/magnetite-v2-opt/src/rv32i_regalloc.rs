@@ -26,13 +26,13 @@ impl Default for CodegenOpts {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum AtomLoc {
+pub(crate) enum AtomLoc {
     Reg(u8),
     Spill(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AtomSrc {
+pub(crate) enum AtomSrc {
     Loc(AtomLoc),
     Imm(u32),
 }
@@ -57,7 +57,7 @@ struct Patch {
     kind: PatchKind,
 }
 
-fn fits_simm12(v: u32) -> bool {
+pub(crate) fn fits_simm12(v: u32) -> bool {
     let s = v as i32;
     (-2048..=2047).contains(&s)
 }
@@ -66,7 +66,7 @@ fn imm12_of(v: u32) -> u32 {
     v & 0xFFF
 }
 
-fn emit_const32(out: &mut Vec<Rv32iInstr>, rd: u8, val: u32, peephole: bool) {
+pub(crate) fn emit_const32(out: &mut Vec<Rv32iInstr>, rd: u8, val: u32, peephole: bool) {
     if rd == REG_ZERO {
         return;
     }
@@ -135,7 +135,7 @@ fn emit_store_atom(out: &mut Vec<Rv32iInstr>, dst: AtomLoc, src_reg: u8) {
 
 /// Emit parallel assignments `dst[i] <- src[i]` cleanly, resolving arbitrary register/spill
 /// permutations and cycles using dedicated scratch registers `t5` and `t6`.
-fn emit_parallel_moves(
+pub(crate) fn emit_parallel_moves(
     out: &mut Vec<Rv32iInstr>,
     moves: &[(AtomSrc, AtomLoc)],
     peephole: bool,
@@ -749,6 +749,9 @@ fn emit_binop32(
     if peephole {
         if let AtomSrc::Imm(c) = b_src {
             let ra = ensure_reg(out, a_src, REG_T3, true);
+            // Gate 2 models a 32-bit shift by its unreduced count, which only a register
+            // can hold once the count exceeds 31.
+            let imm_shift = op_ty.bit_width() < 32 || c == c & op_ty.shift_mask();
             match op {
                 BinOpV2::Add if fits_simm12(c) => {
                     out.push(Rv32iInstr::Addi {
@@ -797,7 +800,7 @@ fn emit_binop32(
                     emit_store_atom(out, dst, rd);
                     return;
                 }
-                BinOpV2::Shl => {
+                BinOpV2::Shl if imm_shift => {
                     let sh = (c & op_ty.shift_mask()) as u8;
                     out.push(Rv32iInstr::Slli {
                         rd,
@@ -808,7 +811,7 @@ fn emit_binop32(
                     emit_store_atom(out, dst, rd);
                     return;
                 }
-                BinOpV2::ShrU => {
+                BinOpV2::ShrU if imm_shift => {
                     let sh = (c & op_ty.shift_mask()) as u8;
                     out.push(Rv32iInstr::Srli {
                         rd,
@@ -818,7 +821,7 @@ fn emit_binop32(
                     emit_store_atom(out, dst, rd);
                     return;
                 }
-                BinOpV2::ShrS => {
+                BinOpV2::ShrS if imm_shift => {
                     let sh = (c & op_ty.shift_mask()) as u8;
                     emit_sext32(out, op_ty, REG_T3, ra, true);
                     out.push(Rv32iInstr::Srai {
@@ -1569,6 +1572,9 @@ fn emit_shrs64(
 /// Emit untrusted register-allocated + peephole-optimized RV32I machine code and its
 /// verification witness (`Rv32iPlan`) for a valid `MiniIR v2` module.
 pub fn codegen_rv32i_v2(m: &ModuleV2, opts: CodegenOpts) -> Result<(Rv32iPlan, Vec<u8>), String> {
+    if opts.enable_regalloc && opts.enable_peephole {
+        return crate::rv32i_codegen::codegen_module(m);
+    }
     let has_mem = m.mem_size > 0;
     let mut prog: Vec<Rv32iInstr> = Vec::new();
     let mut patches: Vec<Patch> = Vec::new();

@@ -15,8 +15,8 @@
     "halt_pc": "0x8000001c",
     "halt_offset": 28,
     "stub_byte_len": 32,
-    "code_byte_len": 164,
-    "image_byte_len": 196,
+    "code_byte_len": 88,
+    "image_byte_len": 120,
     "stack_top": "0x80008000",
     "stack_lo": "0x80007000",
     "stack_budget": 4096,
@@ -27,13 +27,13 @@
   },
   "input_ir_sha256": "60d5ce901d9aaf4b9da53eb7501b2953367d2745afc70b0752748e6146afe79b",
   "opt_ir_sha256": "1bf1c750d1381355045a746e6228d5643e63393a241e6f49d9ec6d1724a1c048",
-  "code_sha256": "aa78547b134a0bfa324b83554626612f8dbf883585d6e39998412bc5ed619eaf",
-  "boot_image_sha256": "b5d3124d0ce145bbd1809ade76e994aba69386ef2e057c63d6fdcd0191562421",
+  "code_sha256": "d86096a1277844f43dd6e0db4afefe9f716080b2f668edae2a01d728d2a7ce04",
+  "boot_image_sha256": "5c38baf49393a7c119567adae5c975f97dfab68391b3fee77c3d99522bfa6b4f",
   "stack_bound": "static (discharged inside verified config check)",
   "static_peak_stack_bytes": 32,
   "branch_trace": [
-    { "func_idx": 0, "orig_block": 1, "kind": "emitted", "opt_block": 1, "branch_pc_offset": 28, "branch_pc": "0x8000003c", "opcode": "beq", "cond_reg": 5, "then_edge_pc": "0x80000040", "else_edge_pc": "0x80000044", "then_block_pc": "0x80000068", "else_block_pc": "0x80000044" },
-    { "func_idx": 0, "orig_block": 2, "kind": "emitted", "opt_block": 2, "branch_pc_offset": 40, "branch_pc": "0x80000048", "opcode": "bne", "cond_reg": 5, "then_edge_pc": "0x80000050", "else_edge_pc": "0x8000004c", "then_block_pc": "0x80000050", "else_block_pc": "0x8000005c" }
+    { "func_idx": 0, "orig_block": 1, "kind": "emitted", "opt_block": 1, "branch_pc_offset": 12, "branch_pc": "0x8000002c", "opcode": "beq", "cond_reg": 5, "then_edge_pc": "0x80000030", "else_edge_pc": "0x80000034", "then_block_pc": "0x80000050", "else_block_pc": "0x80000034" },
+    { "func_idx": 0, "orig_block": 2, "kind": "emitted", "opt_block": 2, "branch_pc_offset": 24, "branch_pc": "0x80000038", "opcode": "bne", "cond_reg": 5, "then_edge_pc": "0x80000040", "else_edge_pc": "0x8000003c", "then_block_pc": "0x80000040", "else_block_pc": "0x80000048" }
   ],
   "post_processing": "none (flat image = startup_stub ++ verified .text verbatim; no linker or relocations)"
 }

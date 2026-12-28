@@ -28,12 +28,12 @@ impl Default for AArch64CodegenOpts {
 }
 
 /// Dedicated scratch registers never assigned to SSA values.
-const SCRATCH_A: u8 = REG_X9;
-const SCRATCH_B: u8 = REG_X10;
-const SCRATCH_TMP: u8 = REG_X11;
+pub(crate) const SCRATCH_A: u8 = REG_X9;
+pub(crate) const SCRATCH_B: u8 = REG_X10;
+pub(crate) const SCRATCH_TMP: u8 = REG_X11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ValSrc {
+pub(crate) enum ValSrc {
     Loc(AArch64ValLoc),
     Imm(u64),
 }
@@ -81,7 +81,7 @@ fn caller_saved_pool() -> Vec<u8> {
     ]
 }
 
-fn emit_mov64(out: &mut Vec<A64Instr>, rd: u8, rs: u8) {
+pub(crate) fn emit_mov64(out: &mut Vec<A64Instr>, rd: u8, rs: u8) {
     if rd != rs && rd != REG_ZR {
         out.push(A64Instr::OrrReg {
             sf: true,
@@ -92,7 +92,7 @@ fn emit_mov64(out: &mut Vec<A64Instr>, rd: u8, rs: u8) {
     }
 }
 
-fn emit_const(out: &mut Vec<A64Instr>, rd: u8, val: u64) {
+pub(crate) fn emit_const(out: &mut Vec<A64Instr>, rd: u8, val: u64) {
     if rd == REG_ZR {
         return;
     }
@@ -154,7 +154,7 @@ fn ensure_reg(out: &mut Vec<A64Instr>, src: ValSrc, scratch: u8) -> u8 {
 }
 
 /// Emit parallel assignments `dst[i] <- src[i]`, resolving permutations and cycles via `SCRATCH_A`/`SCRATCH_B`.
-fn emit_parallel_moves(out: &mut Vec<A64Instr>, moves: &[(ValSrc, AArch64ValLoc)]) {
+pub(crate) fn emit_parallel_moves(out: &mut Vec<A64Instr>, moves: &[(ValSrc, AArch64ValLoc)]) {
     let mut loc_moves: Vec<(AArch64ValLoc, AArch64ValLoc)> = Vec::new();
     let mut imm_moves: Vec<(u64, AArch64ValLoc)> = Vec::new();
 
@@ -816,6 +816,9 @@ pub fn codegen_aarch64_v2(
     m: &ModuleV2,
     opts: AArch64CodegenOpts,
 ) -> Result<(AArch64Plan, Vec<u8>), String> {
+    if opts.enable_regalloc && opts.enable_peephole {
+        return crate::aarch64_codegen::codegen_module(m);
+    }
     let has_mem = m.mem_size > 0;
     let mut prog: Vec<A64Instr> = Vec::new();
     let mut patches: Vec<Patch> = Vec::new();
