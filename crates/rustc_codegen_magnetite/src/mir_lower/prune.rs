@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use super::frame::StackInfo;
 use magnetite_ir_v2::{FunctionV2, InstrV2, TermV2};
 
 /// The values `instr` reads.
@@ -51,7 +52,7 @@ fn edges(term: &mut TermV2) -> Vec<(u32, &mut Vec<u32>)> {
 }
 
 /// Reads the source of each copy in place of the copy.
-fn read_through_copies(f: &mut FunctionV2) {
+fn read_through_copies(f: &mut FunctionV2, mut info: Option<&mut StackInfo>) {
     for block in &mut f.blocks {
         let mut source: HashMap<u32, u32> = HashMap::new();
         let through = |source: &HashMap<u32, u32>, v: &mut u32| *v = *source.get(v).unwrap_or(v);
@@ -69,12 +70,17 @@ fn read_through_copies(f: &mut FunctionV2) {
         for (_, args) in edges(&mut block.term) {
             args.iter_mut().for_each(|v| through(&source, v));
         }
+        if !source.is_empty() {
+            if let Some(info) = info.as_deref_mut() {
+                info.rename(&|v| *source.get(&v).unwrap_or(&v));
+            }
+        }
     }
 }
 
 /// Reads, in place of a block parameter that every edge into the block gives the value it
 /// gives an earlier parameter, that parameter. Returns whether anything read one.
-fn read_one_of_a_kind(f: &mut FunctionV2) -> bool {
+fn read_one_of_a_kind(f: &mut FunctionV2, mut info: Option<&mut StackInfo>) -> bool {
     // What each edge into a block gives it, and whether the edge is from the block.
     let mut given: Vec<Vec<(bool, Vec<u32>)>> = vec![Vec::new(); f.blocks.len()];
     for (from, block) in f.blocks.iter_mut().enumerate() {
@@ -120,6 +126,9 @@ fn read_one_of_a_kind(f: &mut FunctionV2) -> bool {
         for (_, args) in edges(&mut block.term) {
             args.iter_mut().for_each(&mut one);
         }
+        if let Some(info) = info.as_deref_mut() {
+            info.rename(&|v| *first.get(&v).unwrap_or(&v));
+        }
     }
     any
 }
@@ -127,8 +136,17 @@ fn read_one_of_a_kind(f: &mut FunctionV2) -> bool {
 /// Drops the instructions and block parameters of `f` whose values nothing reads, and
 /// the parameters that only say again what another says.
 pub(super) fn drop_unread(f: &mut FunctionV2) {
-    read_through_copies(f);
-    while read_one_of_a_kind(f) {
+    drop_unread_opt(f, None);
+}
+
+/// Same as `drop_unread`, keeping `info`'s stack-pointer and slot references current.
+pub(super) fn drop_unread_with_stack(f: &mut FunctionV2, info: &mut StackInfo) {
+    drop_unread_opt(f, Some(info));
+}
+
+fn drop_unread_opt(f: &mut FunctionV2, mut info: Option<&mut StackInfo>) {
+    read_through_copies(f, info.as_deref_mut());
+    while read_one_of_a_kind(f, info.as_deref_mut()) {
         drop(f);
     }
     drop(f);

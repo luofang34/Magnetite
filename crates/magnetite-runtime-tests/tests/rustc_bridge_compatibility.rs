@@ -2498,6 +2498,28 @@ pub fn ref_into_recursion(n: u32) -> u32 {
 }
 
 #[test]
+fn rustc_bridge_known_stack_pointer_stays_opaque() {
+    let src = r#"#![no_std]
+pub fn ptr_eq_bug() -> u32 {
+    let mut x: u32 = 1;
+    let p: *mut u32 = &mut x;
+    if (p as usize) == 0x3FC || (p as usize) == 0x3F8 {
+        unsafe { *p = 99; }
+    }
+    x
+}
+"#;
+    let (m, _) = compile_inline_rust_with_env(
+        src,
+        "2",
+        &[("MAGNETITE_MEM_SIZE", "0"), ("MAGNETITE_STACK_SIZE", "1024")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(eval_fn(&m, "ptr_eq_bug", &[]).0, 99);
+}
+
+#[test]
 fn rustc_bridge_store_only_and_private_static_entry() {
     let set_val_src = r#"#![no_std]
 pub fn set_val(out: &mut u32, val: u32) {

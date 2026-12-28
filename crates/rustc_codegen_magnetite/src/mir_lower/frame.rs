@@ -289,19 +289,32 @@ fn known_values(
                         };
                         let whole = indexed.stride > 0 && element.1 <= to;
                         let within = Known::Within { at, element, array };
-                        (op == BinOpV2::Add && index == Known::Other && whole).then_some(within)
+                        // An index that is a constant after all: an address formed at
+                        // the array, wherever the stack pointer plus the index is.
+                        let fixed = |by: u64| Known::At {
+                            formed: from,
+                            offset: at.wrapping_add(by as u32 as i32),
+                        };
+                        match (index, base) {
+                            _ if op != BinOpV2::Add || !whole => None,
+                            (Known::Other, _) => Some(within),
+                            (Known::Const(by), Known::Sp(_) | Known::At { formed: ..0, .. }) => {
+                                Some(fixed(by))
+                            }
+                            _ => None,
+                        }
                     };
                     let value = match (op, a, b) {
                         (_, Known::Const(a), Known::Const(b)) => {
                             Known::Const(eval_binop_v2(op, op_ty, a, b))
                         }
+                        _ if element(lhs, b).or_else(|| element(rhs, a)).is_some() => {
+                            element(lhs, b).or_else(|| element(rhs, a)).unwrap()
+                        }
                         (BinOpV2::Add | BinOpV2::Sub, address, Known::Const(by)) => {
                             moved(address, by)
                         }
                         (BinOpV2::Add, Known::Const(by), address) => moved(address, by),
-                        _ if element(lhs, b).or_else(|| element(rhs, a)).is_some() => {
-                            element(lhs, b).or_else(|| element(rhs, a)).unwrap()
-                        }
                         (BinOpV2::Add, Known::Sp(sp) | Known::Indexed(sp), Known::Other)
                         | (BinOpV2::Add, Known::Other, Known::Sp(sp) | Known::Indexed(sp)) => {
                             Known::Indexed(sp)
@@ -1293,6 +1306,46 @@ mod tests {
         assert_eq!(kept_in_values(&before, &[info], &INPUTS), before);
     }
 
+    /// An index that turns out a constant gives an address in the array, though the stack
+    /// pointer plus the index is above the frame.
+    #[test]
+    fn a_constant_index_is_an_address_in_its_array() {
+        let mut w = Writer::default();
+        let (x, y) = (w.value(U32), w.value(U32));
+        let top = w.constant(TOP as u32);
+        for element in 0..4 {
+            let addr = w.at(top, -32 + 4 * element);
+            let val = w.constant(0x0101_0101 * (element as u32 + 1));
+            let val = w.binary(BinOpV2::Xor, val, x);
+            w.store(addr, MemWidth::Word, val);
+        }
+        let beside = w.at(top, -12);
+        w.store(beside, MemWidth::Word, y);
+        let index = w.constant(8);
+        let sum = w.binary(BinOpV2::Add, top, index);
+        let element = w.at(sum, -32);
+        let third = w.load(element, MemWidth::Word, false, U32);
+        let beside = w.load(beside, MemWidth::Word, false, U32);
+        let result = w.binary(BinOpV2::Xor, third, beside);
+        let block = w.block(vec![x, y], TermV2::Return { val: result });
+        let mut info = StackInfo {
+            root: Some(top),
+            taken: Vec::new(),
+            slots: vec![(top, -32, -8)],
+            indexed: Vec::new(),
+        };
+        let before = module(vec![w.function(2, vec![block])]);
+        assert_eq!(kept_in_values(&before, &[info.clone()], &INPUTS), before);
+        info.indexed.push(Indexed {
+            sum,
+            base: top,
+            array: (-32, -16),
+            stride: 4,
+        });
+        let after = kept_in_values(&before, &[info], &INPUTS);
+        assert_eq!(memory_instrs(&after.functions[0]), 0);
+    }
+
     /// Two elements of two halves and a word each, and a word beside them: `x` picks the
     /// element and the half. The lowering gives the halves as `stride` bytes each.
     fn halves_in_elements(stride: i32) -> (FunctionV2, StackInfo) {
@@ -1542,5 +1595,69 @@ mod tests {
             eval_v2_module(&after, 0, &[42], &mem, 10_000),
             eval_v2_module(&before, 0, &[42], &mem, 10_000)
         );
+    }
+
+    #[test]
+    fn prune_keeps_stack_info_slots_alive() {
+        use super::super::prune;
+        // Callee(arg): stores 99 at arg + 8.
+        let mut cw = Writer::default();
+        let carg = cw.value(U32);
+        let dst = cw.at(carg, 8);
+        let n99 = cw.constant(99);
+        cw.store(dst, MemWidth::Word, n99);
+        let cblock = cw.block(vec![carg], TermV2::Return { val: n99 });
+        let callee = cw.function(1, vec![cblock]);
+
+        // Caller: loop header has duplicate sp params `[own_sp, dead_sp]`;
+        // `dead_sp` owns slot [-16, 0), `own_sp` owns narrower [-16, -8) and [-8, 0).
+        let mut w = Writer::default();
+        let flag = w.value(U32);
+        let root_sp = w.constant(TOP as u32);
+        let entry = w.block(
+            vec![flag],
+            TermV2::Jump {
+                target: 1,
+                args: vec![flag, root_sp, root_sp],
+            },
+        );
+        let (f2, own_sp, dead_sp) = (w.value(U32), w.value(U32), w.value(U32));
+        let a = w.at(own_sp, -16);
+        let b = w.at(own_sp, -8);
+        let one = w.constant(1);
+        let two = w.constant(2);
+        w.store(a, MemWidth::Word, one);
+        w.store(b, MemWidth::Word, two);
+        w.call(1, &[a]);
+        let res = w.load(b, MemWidth::Word, false, U32);
+        let zero = w.constant(0);
+        let loop_bb = w.block(
+            vec![f2, own_sp, dead_sp],
+            TermV2::BrIf {
+                cond: f2,
+                then_target: 1,
+                then_args: vec![zero, own_sp, dead_sp],
+                else_target: 2,
+                else_args: vec![res],
+            },
+        );
+        let ret_v = w.value(U32);
+        let done = w.block(vec![ret_v], TermV2::Return { val: ret_v });
+        let caller = w.function(1, vec![entry, loop_bb, done]);
+
+        let mut m = module(vec![caller, callee]);
+        let mut info = StackInfo {
+            root: Some(root_sp),
+            taken: vec![dead_sp],
+            slots: vec![(dead_sp, -16, 0), (own_sp, -16, -8), (own_sp, -8, 0)],
+            indexed: Vec::new(),
+        };
+        let mem = vec![0u8; TOP as usize];
+        let want = eval_v2_module(&m, 0, &[0], &mem, 10_000).unwrap().value;
+        assert_eq!(want, 99);
+        prune::drop_unread_with_stack(&mut m.functions[0], &mut info);
+        keep_frames_in_values(&mut m.functions, &[info, StackInfo::default()]);
+        let got = eval_v2_module(&m, 0, &[0], &mem, 10_000).unwrap().value;
+        assert_eq!(got, 99);
     }
 }
